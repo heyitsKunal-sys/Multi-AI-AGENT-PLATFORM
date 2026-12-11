@@ -1,6 +1,53 @@
-node_modules
+# Dependencies and environments
+node_modules/
+frontend/node_modules-incomplete/
+.venv/
+venv/
+env/
 
+# Environment and credential files
 .env
+.env.*
+!.env.example
+**/.env
+**/.env.*
+!**/.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+firebase-adminsdk*.json
+firebase-service-account*.json
 
-/backend/.env
-/.venv/
+# Python generated files
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Frontend build output
+dist/
+dist-ssr/
+
+# Local databases and generated application data
+.chroma/
+**/.chroma/
+*.sqlite
+*.sqlite3
+*.db
+
+# Logs and archives
+*.log
+*.zip
+*.tar
+*.tar.gz
+
+# Editor and OS files
+.vscode/*
+!.vscode/settings.json
+.idea/
+.DS_Store
+Thumbs.db
