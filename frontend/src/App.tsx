@@ -14,7 +14,6 @@ import {
   LogOut,
   Maximize2,
   Menu,
-  Mic,
   MessageSquare,
   PanelLeft,
   Paperclip,
@@ -1702,9 +1701,6 @@ function Workspace({
                       />
                     </label>
                   )}
-                  <Button variant="ghost" size="icon" type="button" aria-label="Use microphone">
-                    <Mic className="size-5" />
-                  </Button>
                   <Button
                     className="bg-blue-600 text-white hover:bg-blue-500"
                     size="icon"
