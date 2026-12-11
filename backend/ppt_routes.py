@@ -1,13 +1,9 @@
-import os
 from io import BytesIO
-from time import sleep
 from typing import Annotated
 from uuid import UUID, uuid4
 
-import httpx2
 from fastapi import APIRouter, Depends, HTTPException, Response
-from google import genai
-from google.genai import errors, types
+from groq import APIError, RateLimitError
 from pydantic import BaseModel, Field, StringConstraints, ValidationError
 from pymongo.errors import PyMongoError
 from pptx import Presentation
@@ -16,7 +12,7 @@ from pptx.enum.shapes import MSO_SHAPE
 from pptx.util import Inches, Pt
 
 from auth_routes import get_current_user
-from chat import chat_turns, save_turn
+from chat import chat_turns, client, model, save_turn
 
 router = APIRouter(tags=["PPT Agent"])
 PPTX_MEDIA_TYPE = "application/vnd.openxmlformats-officedocument.presentationml.presentation"
@@ -45,6 +41,21 @@ class SlideContent(BaseModel):
 
 class PresentationOutline(BaseModel):
     slides: list[SlideContent]
+
+
+def strict_json_schema(schema: dict) -> dict:
+    if schema.get("type") == "object":
+        schema["additionalProperties"] = False
+
+    for value in schema.values():
+        if isinstance(value, dict):
+            strict_json_schema(value)
+        elif isinstance(value, list):
+            for item in value:
+                if isinstance(item, dict):
+                    strict_json_schema(item)
+
+    return schema
 
 
 def add_text(slide, text, x, y, width, height, *, size, color=WHITE, bold=False) -> None:
@@ -106,14 +117,18 @@ def build_powerpoint(outline: PresentationOutline) -> bytes:
     return output.getvalue()
 
 
-def powerpoint_response(content: bytes) -> Response:
+def powerpoint_response(content: bytes, *, provider: str | None = None) -> Response:
+    headers = {
+        "Content-Disposition": 'attachment; filename="benchwork-presentation.pptx"',
+        "Cache-Control": "private, no-store",
+    }
+    if provider:
+        headers["X-Presentation-Provider"] = provider
+
     return Response(
         content=content,
         media_type=PPTX_MEDIA_TYPE,
-        headers={
-            "Content-Disposition": 'attachment; filename="benchwork-presentation.pptx"',
-            "Cache-Control": "private, no-store",
-        },
+        headers=headers,
     )
 
 
@@ -121,11 +136,6 @@ def powerpoint_response(content: bytes) -> Response:
 def generate_presentation(
     request: PresentationRequest, user: CurrentUser, conversation_id: UUID | None = None
 ) -> Response:
-    api_key = os.getenv("GEMINI_API_KEY")
-    model = os.getenv("GEMINI_MODEL")
-    if not api_key or not model:
-        raise HTTPException(status_code=503, detail="PPT generation is not configured.")
-
     prompt = (
         f"Create exactly {request.slide_count} slides for the requested topic. "
         "Use the first slide to introduce the topic, middle slides to explain one idea each, "
@@ -135,53 +145,56 @@ def generate_presentation(
         f"statistics or citations.\n\nRequested topic: {request.topic}"
     )
 
-    schema = PresentationOutline.model_json_schema()
+    schema = strict_json_schema(PresentationOutline.model_json_schema())
     schema["properties"]["slides"].update(minItems=request.slide_count, maxItems=request.slide_count)
 
-    config = types.GenerateContentConfig(
-        response_mime_type="application/json",
-        response_json_schema=schema,
-    )
-
     try:
-        for attempt in range(2):
-            try:
-                with genai.Client(
-                    api_key=api_key,
-                    http_options=types.HttpOptions(
-                        timeout=30_000,
-                        retry_options=types.HttpRetryOptions(attempts=1),
-                    ),
-                ) as client:
-                    result = client.models.generate_content(
-                        model=model, contents=prompt, config=config
-                    )
-                break
-            except httpx2.RemoteProtocolError:
-                if attempt == 1:
-                    raise
-                sleep(0.5)
-    except httpx2.TimeoutException as exc:
-        raise HTTPException(status_code=504, detail="Gemini timed out. Try again.") from exc
-    except httpx2.RequestError as exc:
+        completion = client.chat.completions.create(
+            model=model,
+            messages=[
+                {
+                    "role": "system",
+                    "content": "Return only a JSON object matching the supplied schema.",
+                },
+                {"role": "user", "content": prompt},
+            ],
+            response_format={
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "presentation_outline",
+                    "schema": schema,
+                    "strict": True,
+                },
+            },
+            max_completion_tokens=4096,
+        )
+    except RateLimitError as exc:
+        raise HTTPException(
+            status_code=429,
+            detail="Presentation generation rate limit reached. Try again shortly.",
+        ) from exc
+    except APIError as exc:
         raise HTTPException(
             status_code=502,
-            detail="The connection to Gemini was interrupted. Try again.",
+            detail="Presentation provider is temporarily unavailable.",
         ) from exc
-    except errors.APIError as exc:
-        if exc.code == 429:
-            raise HTTPException(status_code=429, detail="Presentation generation rate limit reached.") from exc
-        if exc.code == 503:
-            raise HTTPException(status_code=503, detail="Gemini is currently busy.") from exc
-        raise HTTPException(status_code=502, detail="Gemini could not generate the presentation.") from exc
 
     try:
-        outline = PresentationOutline.model_validate_json(result.text or "")
+        content = (
+            completion.choices[0].message.content if completion.choices else None
+        )
+        outline = PresentationOutline.model_validate_json(content or "")
     except ValidationError as exc:
-        raise HTTPException(status_code=502, detail="Gemini returned an invalid slide outline.") from exc
+        raise HTTPException(
+            status_code=502,
+            detail="Presentation provider returned an invalid slide outline.",
+        ) from exc
 
     if len(outline.slides) != request.slide_count:
-        raise HTTPException(status_code=502, detail="Gemini returned a different slide count.")
+        raise HTTPException(
+            status_code=502,
+            detail="Presentation provider returned a different slide count.",
+        )
 
     content = build_powerpoint(outline)
     if conversation_id is not None:
@@ -193,7 +206,7 @@ def generate_presentation(
             agent="ppt", presentation_id=str(uuid4()), presentation_bytes=content,
         )
 
-    return powerpoint_response(content)
+    return powerpoint_response(content, provider="groq")
 
 
 @router.get("/ppt/download/{presentation_id}")

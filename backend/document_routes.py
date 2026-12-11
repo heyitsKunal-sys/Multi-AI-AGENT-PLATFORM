@@ -2,20 +2,17 @@ import json
 import logging
 import os
 from datetime import datetime, timezone
-from time import sleep
 from typing import Annotated
 from uuid import UUID
 
 import httpx
-import httpx2
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
-from google import genai
-from google.genai import errors, types
+from groq import APIError, RateLimitError
 from pydantic import BaseModel, Field, ValidationError
 from pymongo.errors import PyMongoError
 
 from auth_routes import get_current_user
-from chat import save_turn
+from chat import client, model, save_turn
 from db import database
 
 router = APIRouter(prefix="/documents", tags=["PDF Agent"])
@@ -136,52 +133,37 @@ def generate_pdf_answer(data: bytes, question: str) -> PdfAnswer:
     if not retrieval.matches:
         return PdfAnswer(answer="No relevant passages were found.", sources=[])
 
-    api_key = os.getenv("GEMINI_API_KEY")
-    model = os.getenv("GEMINI_MODEL")
-    if not api_key or not model:
-        raise HTTPException(status_code=503, detail="PDF answers are not configured.")
-
     prompt = json.dumps(
         {"question": question, "passages": [page.model_dump() for page in retrieval.matches]},
         ensure_ascii=False,
     )
 
-    config = types.GenerateContentConfig(system_instruction=ANSWER_INSTRUCTIONS)
-
     try:
-        for attempt in range(2):
-            try:
-                with genai.Client(
-                    api_key=api_key,
-                    http_options=types.HttpOptions(
-                        timeout=30_000,
-                        retry_options=types.HttpRetryOptions(attempts=1),
-                    ),
-                ) as client:
-                    result = client.models.generate_content(
-                        model=model, contents=prompt, config=config,
-                    )
-                break
-            except httpx2.RemoteProtocolError:
-                if attempt == 1:
-                    raise
-                sleep(0.5)
-    except httpx2.TimeoutException as exc:
-        raise HTTPException(status_code=504, detail="Gemini timed out. Try the question again.") from exc
-    except httpx2.RequestError as exc:
+        completion = client.chat.completions.create(
+            model=model,
+            messages=[
+                {"role": "system", "content": ANSWER_INSTRUCTIONS},
+                {"role": "user", "content": prompt},
+            ],
+            max_completion_tokens=1024,
+        )
+    except RateLimitError as exc:
         raise HTTPException(
-            status_code=502, detail="The Gemini connection was interrupted. Try the question again."
+            status_code=429,
+            detail="PDF answer rate limit reached. Try again shortly.",
         ) from exc
-    except errors.APIError as exc:
-        if exc.code == 429:
-            raise HTTPException(status_code=429, detail="PDF answer rate limit reached.") from exc
-        if exc.code == 503:
-            raise HTTPException(status_code=503, detail="Gemini is currently busy.") from exc
-        raise HTTPException(status_code=502, detail="Gemini could not generate the PDF answer.") from exc
+    except APIError as exc:
+        raise HTTPException(
+            status_code=502,
+            detail="PDF answer provider is temporarily unavailable.",
+        ) from exc
 
-    answer = (result.text or "").strip()
+    answer = (
+        completion.choices[0].message.content if completion.choices else None
+    )
+    answer = answer.strip() if answer else ""
     if not answer:
-        raise HTTPException(status_code=502, detail="Gemini returned an empty PDF answer.")
+        raise HTTPException(status_code=502, detail="PDF provider returned an empty answer.")
 
     sources = [
         ExtractedPage(
