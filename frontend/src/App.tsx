@@ -3,6 +3,7 @@ import type { FormEvent } from 'react'
 import {
   ArrowRight,
   ArrowLeft,
+  BadgeDollarSign,
   Bot,
   Check,
   ChevronRight,
@@ -48,8 +49,11 @@ import {
 } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
 import { auth } from './firebase'
+import PaymentPage from './Payment'
+import { isPlanId, plans } from './plans'
+import type { PlanId } from './plans'
 
-type Page = 'landing' | 'login' | 'signup' | 'workspace'
+type Page = 'landing' | 'login' | 'signup' | 'workspace' | 'payment'
 type AgentId = 'auto' | 'chat' | 'coding' | 'pdf' | 'ppt' | 'search'
 
 type WorkspaceMessage = {
@@ -303,31 +307,6 @@ const agents = [
   },
 ]
 
-const plans = [
-  {
-    name: 'Free',
-    price: '₹0',
-    description: 'For exploring BenchWork.',
-    features: ['1,000 credits to start', 'All five specialist agents', 'Saved conversations'],
-    cta: 'Start for free',
-  },
-  {
-    name: 'Pro',
-    price: '₹499',
-    description: 'For focused individual work.',
-    features: ['20,000 credits every month', 'Priority responses', 'Advanced exports'],
-    cta: 'Upgrade to Pro',
-    featured: true,
-  },
-  {
-    name: 'Business',
-    price: '₹1,999',
-    description: 'For teams that move quickly.',
-    features: ['100,000 credits every month', 'Shared team workspace', 'Priority support'],
-    cta: 'Choose Business',
-  },
-]
-
 const pageWidth = 'mx-auto w-full max-w-6xl px-5 sm:px-8 lg:px-10'
 
 function Logo({ compact = false }: { compact?: boolean }) {
@@ -542,8 +521,10 @@ function AuthPage({
 
 function LandingPage({
   onNavigate,
+  onSelectPlan,
 }: {
   onNavigate: (page: Page) => void
+  onSelectPlan: (planId: PlanId) => void
 }) {
   const [menuOpen, setMenuOpen] = useState(false)
 
@@ -760,7 +741,7 @@ function LandingPage({
                     <Button
                       className={`mt-7 w-full ${plan.featured ? 'bg-blue-600 text-white hover:bg-blue-500' : ''}`}
                       variant={plan.featured ? 'default' : 'outline'}
-                      onClick={() => onNavigate('signup')}
+                      onClick={() => onSelectPlan(plan.id)}
                     >
                       {plan.cta}
                     </Button>
@@ -878,9 +859,17 @@ async function fetchChatHistory(
 function Workspace({
   user,
   onLogout,
+  onOpenPricing,
+  paymentOpen,
+  selectedPlan,
+  onClosePayment,
 }: {
   user: User
   onLogout: () => void
+  onOpenPricing: () => void
+  paymentOpen: boolean
+  selectedPlan: PlanId
+  onClosePayment: () => void
 }) {
   const [selectedAgent, setSelectedAgent] = useState<AgentId>('auto')
   const [draft, setDraft] = useState('')
@@ -902,6 +891,10 @@ function Workspace({
     'loading' | 'ready' | 'error'
   >('loading')
   const [conversationListAttempt, setConversationListAttempt] = useState(0)
+  const [billingAccount, setBillingAccount] = useState<{
+    plan_id: PlanId
+    credits: number
+  } | null>(null)
   const [conversationId, setConversationId] = useState<string | null>(() =>
     crypto.randomUUID(),
   )
@@ -910,6 +903,30 @@ function Workspace({
   const codingActive = selectedAgent === 'coding'
   const selectedFile = codingFiles.find((file) => file.name === activeFile)
   const previewDocument = previewOpen && panelMode === 'preview' ? buildPreview(codingFiles) : null
+
+  useEffect(() => {
+    const controller = new AbortController()
+
+    async function loadBilling() {
+      try {
+        const token = await user.getIdToken()
+        const response = await fetch('/billing/status', {
+          headers: { Authorization: `Bearer ${token}` },
+          signal: controller.signal,
+        })
+        if (!response.ok) return
+        const account = await response.json()
+        if (!controller.signal.aborted) setBillingAccount(account)
+      } catch (requestError) {
+        if (!controller.signal.aborted && requestError instanceof Error) {
+          setError(requestError.message)
+        }
+      }
+    }
+
+    void loadBilling()
+    return () => controller.abort()
+  }, [user])
 
   useEffect(() => {
     const controller = new AbortController()
@@ -1428,9 +1445,21 @@ function Workspace({
             <div className="min-w-0 flex-1">
               <p className="truncate text-sm font-medium">{user.email}</p>
               <p className="mt-0.5 flex items-center gap-1 text-xs text-zinc-500">
-                <Coins className="size-3" /> 1,000 credits
+                <Coins className="size-3" />
+                {billingAccount
+                  ? `${billingAccount.credits.toLocaleString()} credits`
+                  : 'Loading credits…'}
               </p>
             </div>
+            <Button
+              variant="ghost"
+              size="icon"
+              onClick={onOpenPricing}
+              aria-label="Plans and pricing"
+              title="Plans and pricing"
+            >
+              <BadgeDollarSign className="size-4" />
+            </Button>
             <Button variant="ghost" size="icon" onClick={onLogout} aria-label="Log out">
               <LogOut className="size-4" />
             </Button>
@@ -1801,24 +1830,103 @@ function Workspace({
           )}
         </div>
       </main>
+      {paymentOpen && (
+        <PaymentPage
+          user={user}
+          selectedPlan={selectedPlan}
+          embedded
+          onClose={onClosePayment}
+          onAccountUpdated={setBillingAccount}
+        />
+      )}
       </div>
   )
 }
 
 export default function App() {
   const [user, setUser] = useState<User | null | undefined>(undefined)
-  const [page, setPage] = useState<Page>('landing')
+  const [page, setPage] = useState<Page>(() =>
+    window.location.pathname === '/payment' ? 'payment' : 'landing',
+  )
+  const [selectedPlan, setSelectedPlan] = useState<PlanId>(() => {
+    const requestedPlan = new URLSearchParams(window.location.search).get('plan')
+    return isPlanId(requestedPlan) ? requestedPlan : 'free'
+  })
+  const [paymentOpen, setPaymentOpen] = useState(false)
 
   useEffect(() => {
     return onAuthStateChanged(auth, (nextUser) => {
       setUser(nextUser)
-      if (nextUser) setPage('workspace')
+      if (nextUser) {
+        const pendingRoute = sessionStorage.getItem('benchwork.pendingRoute')
+        if (pendingRoute) {
+          const pendingUrl = new URL(pendingRoute, window.location.origin)
+          const plan = pendingUrl.searchParams.get('plan')
+          if (pendingUrl.origin === window.location.origin && pendingUrl.pathname === '/payment' && isPlanId(plan)) {
+            setSelectedPlan(plan)
+            setPage('payment')
+            window.history.replaceState({}, '', pendingUrl.pathname + pendingUrl.search)
+          } else {
+            setPage('workspace')
+            window.history.replaceState({}, '', '/')
+          }
+          sessionStorage.removeItem('benchwork.pendingRoute')
+          sessionStorage.removeItem('benchwork.pendingPlan')
+          return
+        }
+
+        if (window.location.pathname === '/payment') {
+          const plan = new URLSearchParams(window.location.search).get('plan')
+          setSelectedPlan(isPlanId(plan) ? plan : 'free')
+          setPage('payment')
+        } else {
+          setPage('workspace')
+        }
+        return
+      }
+
+      if (window.location.pathname === '/payment') {
+        const plan = new URLSearchParams(window.location.search).get('plan')
+        const route = `/payment?plan=${isPlanId(plan) ? plan : 'free'}`
+        sessionStorage.setItem('benchwork.pendingRoute', route)
+        sessionStorage.setItem('benchwork.pendingPlan', isPlanId(plan) ? plan : 'free')
+        setSelectedPlan(isPlanId(plan) ? plan : 'free')
+        setPage('login')
+      }
     })
   }, [])
 
   function navigate(nextPage: Page) {
     setPage(nextPage)
+    const path = nextPage === 'payment'
+      ? `/payment?plan=${selectedPlan}`
+      : nextPage === 'landing' || nextPage === 'workspace'
+        ? '/'
+        : `/${nextPage}`
+    window.history.pushState({}, '', path)
     window.scrollTo({ top: 0, behavior: 'smooth' })
+  }
+
+  function selectPlan(planId: PlanId) {
+    setSelectedPlan(planId)
+    if (!user) {
+      const route = `/payment?plan=${planId}`
+      sessionStorage.setItem('benchwork.pendingRoute', route)
+      sessionStorage.setItem('benchwork.pendingPlan', planId)
+      navigate('login')
+      return
+    }
+
+    setPage('payment')
+    window.history.pushState({}, '', `/payment?plan=${planId}`)
+  }
+
+  function closePayment() {
+    sessionStorage.removeItem('benchwork.pendingRoute')
+    sessionStorage.removeItem('benchwork.pendingPlan')
+    setPaymentOpen(false)
+    setPage('workspace')
+    window.history.pushState({}, '', '/')
   }
 
   async function logout() {
@@ -1838,12 +1946,36 @@ export default function App() {
   }
 
   if (user && page === 'workspace') {
-    return <Workspace key={user.uid} user={user} onLogout={logout} />
+    return (
+      <>
+        <Workspace
+          key={user.uid}
+          user={user}
+          onLogout={logout}
+          onOpenPricing={() => setPaymentOpen(true)}
+          paymentOpen={paymentOpen}
+          selectedPlan={selectedPlan}
+          onClosePayment={closePayment}
+        />
+      </>
+    )
+  }
+
+  if (user && page === 'payment') {
+    return (
+      <PaymentPage
+        user={user}
+        selectedPlan={selectedPlan}
+        embedded={false}
+        onClose={closePayment}
+        onAccountUpdated={() => undefined}
+      />
+    )
   }
 
   if (page === 'login' || page === 'signup') {
     return <AuthPage mode={page} onNavigate={navigate} />
   }
 
-  return <LandingPage onNavigate={navigate} />
+  return <LandingPage onNavigate={navigate} onSelectPlan={selectPlan} />
 }
