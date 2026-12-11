@@ -1,0 +1,8 @@
+services:
+  backend:
+    build: !reset []
+    image: ghcr.io/heyitskunal-sys/multi-ai-agent-platform-api:${BENCHWORK_RELEASE:?Set BENCHWORK_RELEASE to a release tag}
+
+  document-service:
+    build: !reset []
+    image: ghcr.io/heyitskunal-sys/multi-ai-agent-platform-document-service:${BENCHWORK_RELEASE:?Set BENCHWORK_RELEASE to a release tag}

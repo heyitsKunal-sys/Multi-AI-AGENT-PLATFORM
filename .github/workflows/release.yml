@@ -1,0 +1,94 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.release.outputs.version }}
+      sha: ${{ steps.release.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: release
+        shell: bash
+        run: |
+          version="${GITHUB_REF_NAME}"
+          if [[ ! "${version}" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "Invalid release tag '${version}'. Expected vMAJOR.MINOR.PATCH."
+            exit 1
+          fi
+
+          git fetch --no-tags origin main
+          if ! git merge-base --is-ancestor "${GITHUB_SHA}" "origin/main"; then
+            echo "Release tag must point to a commit on main."
+            exit 1
+          fi
+
+          echo "version=${version}" >> "${GITHUB_OUTPUT}"
+          echo "sha=${GITHUB_SHA}" >> "${GITHUB_OUTPUT}"
+
+  ci:
+    needs: validate
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+
+  publish:
+    needs:
+      - validate
+      - ci
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    env:
+      VERSION: ${{ needs.validate.outputs.version }}
+      SHA: ${{ needs.validate.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build both release images
+        shell: bash
+        run: |
+          owner="$(printf '%s' "${GITHUB_REPOSITORY_OWNER}" | tr '[:upper:]' '[:lower:]')"
+          api_image="ghcr.io/${owner}/multi-ai-agent-platform-api"
+          document_image="ghcr.io/${owner}/multi-ai-agent-platform-document-service"
+
+          docker buildx build \
+            --target backend \
+            --tag "${api_image}:${VERSION}" \
+            --tag "${api_image}:${SHA}" \
+            --load \
+            .
+
+          docker buildx build \
+            --target document-service \
+            --tag "${document_image}:${VERSION}" \
+            --tag "${document_image}:${SHA}" \
+            --load \
+            .
+      - name: Publish both release images
+        shell: bash
+        run: |
+          owner="$(printf '%s' "${GITHUB_REPOSITORY_OWNER}" | tr '[:upper:]' '[:lower:]')"
+          api_image="ghcr.io/${owner}/multi-ai-agent-platform-api"
+          document_image="ghcr.io/${owner}/multi-ai-agent-platform-document-service"
+
+          docker push "${api_image}:${VERSION}"
+          docker push "${api_image}:${SHA}"
+          docker push "${document_image}:${VERSION}"
+          docker push "${document_image}:${SHA}"
