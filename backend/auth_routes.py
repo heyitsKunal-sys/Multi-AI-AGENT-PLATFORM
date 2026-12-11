@@ -7,6 +7,8 @@ router = APIRouter(prefix="/auth", tags=["Authentication"])
 firebase_app = firebase_admin.initialize_app()
 bearer = HTTPBearer(auto_error=False)
 
+TOKEN_CLOCK_TOLERANCE_SECONDS = 5
+
 
 def get_current_user(
     credentials: HTTPAuthorizationCredentials | None = Depends(bearer),
@@ -19,7 +21,11 @@ def get_current_user(
         )
 
     try:
-        return auth.verify_id_token(credentials.credentials, app=firebase_app)
+        return auth.verify_id_token(
+            credentials.credentials,
+            app=firebase_app,
+            clock_skew_seconds=TOKEN_CLOCK_TOLERANCE_SECONDS,
+        )
     except auth.CertificateFetchError as exc:
         raise HTTPException(
             status_code=503,

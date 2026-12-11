@@ -16,6 +16,8 @@ export default defineConfig({
       '/coding': 'http://127.0.0.1:8000',
       '/search': 'http://127.0.0.1:8000',
       '/documents': 'http://127.0.0.1:8000',
+      '/ppt': 'http://127.0.0.1:8000',
+      '/auto': 'http://127.0.0.1:8000',
     },
   },
-});
+})

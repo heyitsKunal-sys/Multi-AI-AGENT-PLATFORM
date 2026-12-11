@@ -61,6 +61,8 @@ type WorkspaceMessage = {
   sources?: SearchResponse['results']
   files?: GeneratedFile[]
   pdfSources?: PdfSource[]
+  presentation?: Blob
+  presentationId?: string | null
 }
 
 type GeneratedFile = {
@@ -106,6 +108,93 @@ async function postPdf<T>(path: string, token: string, body: FormData | string):
   }
 
   return data as T
+}
+
+const PPTX_MEDIA_TYPE =
+  'application/vnd.openxmlformats-officedocument.presentationml.presentation'
+
+async function generatePresentation(
+  topic: string, slideCount: number, token: string, conversationId: string,
+) {
+  const params = new URLSearchParams({ conversation_id: conversationId })
+  const response = await fetch(`/ppt/generate?${params}`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({ topic, slide_count: slideCount }),
+  })
+
+  if (!response.ok) {
+    const data = await response.json().catch(() => null)
+    const detail = typeof data?.detail === 'string' ? data.detail : null
+    throw new Error(detail ?? `Presentation request failed (HTTP ${response.status}).`)
+  }
+
+  if (response.headers.get('content-type')?.split(';')[0] !== PPTX_MEDIA_TYPE) {
+    throw new Error('The server did not return a PowerPoint file.')
+  }
+
+  const presentation = await response.blob()
+  if (presentation.size === 0) throw new Error('The PowerPoint file was empty.')
+
+  return presentation
+}
+
+function downloadPresentation(presentation: Blob) {
+  const url = URL.createObjectURL(presentation)
+  const link = document.createElement('a')
+  link.href = url
+  link.download = 'benchwork-presentation.pptx'
+  document.body.append(link)
+  link.click()
+  link.remove()
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+}
+
+type Specialist = Exclude<AgentId, 'auto'>
+
+async function chooseSpecialist(message: string, hasPdf: boolean, token: string): Promise<Specialist> {
+  const response = await fetch('/auto/route', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({ message, has_pdf: hasPdf }),
+  })
+  const decision = await response.json().catch(() => null)
+
+  if (!response.ok) {
+    throw new Error(typeof decision?.detail === 'string'
+      ? decision.detail
+      : 'Auto Agent could not select a specialist.')
+  }
+
+  const agent: unknown = decision?.agent
+  if (agent !== 'chat' && agent !== 'coding' && agent !== 'search' && agent !== 'pdf' && agent !== 'ppt') {
+    throw new Error('Auto Agent returned an invalid routing decision.')
+  }
+
+  if (agent === 'pdf' && (decision.requires_pdf || !hasPdf)) {
+    throw new Error('Attach a PDF with the paperclip, then send your question again.')
+  }
+
+  return agent
+}
+
+function requestedSlideCount(message: string): number {
+  const count = message.match(
+    /\b(\d+|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)\s*[-–]?\s*slides?\b/i,
+  )?.[1].toLowerCase()
+  if (!count) return 5
+
+  const words = ['zero', 'one', 'two', 'three', 'four', 'five', 'six',
+    'seven', 'eight', 'nine', 'ten', 'eleven', 'twelve']
+  const slides = /^\d+$/.test(count) ? Number(count) : words.indexOf(count)
+  if (slides < 2 || slides > 10) throw new Error('Choose between 2 and 10 slides.')
+  return slides
 }
 
 type ConversationSummary = {
@@ -743,6 +832,50 @@ function buildPreview(files: GeneratedFile[]): string | null {
   return '<!doctype html>' + document.documentElement.outerHTML
 }
 
+const tokenRefreshes = new WeakMap<User, Promise<string>>()
+
+async function fetchChatHistory(
+  user: User,
+  path: string,
+  signal: AbortSignal,
+): Promise<Response> {
+  function assertActiveSession() {
+    signal.throwIfAborted()
+    if (auth.currentUser !== user) {
+      throw new Error('Your sign-in session changed. Please try again.')
+    }
+  }
+
+  function request(token: string) {
+    assertActiveSession()
+    return fetch(path, {
+      headers: { Authorization: `Bearer ${token}` },
+      signal,
+    })
+  }
+
+  assertActiveSession()
+  const originalToken = await user.getIdToken()
+  const response = await request(originalToken)
+  if (response.status !== 401) return response
+
+  assertActiveSession()
+  const currentToken = await user.getIdToken()
+  assertActiveSession()
+
+  if (currentToken !== originalToken) return request(currentToken)
+
+  let pendingRefresh = tokenRefreshes.get(user)
+  if (!pendingRefresh) {
+    pendingRefresh = user.getIdToken(true).finally(() => {
+      tokenRefreshes.delete(user)
+    })
+    tokenRefreshes.set(user, pendingRefresh)
+  }
+
+  return request(await pendingRefresh)
+}
+
 function Workspace({
   user,
   onLogout,
@@ -752,6 +885,7 @@ function Workspace({
 }) {
   const [selectedAgent, setSelectedAgent] = useState<AgentId>('auto')
   const [draft, setDraft] = useState('')
+  const [slideCount, setSlideCount] = useState(5)
   const [pendingPdf, setPendingPdf] = useState<File | null>(null)
   const [pdfByConversation, setPdfByConversation] = useState<Record<string, AttachedPdf>>({})
   const [sidebarOpen, setSidebarOpen] = useState(false)
@@ -768,6 +902,7 @@ function Workspace({
   const [conversationStatus, setConversationStatus] = useState<
     'loading' | 'ready' | 'error'
   >('loading')
+  const [conversationListAttempt, setConversationListAttempt] = useState(0)
   const [conversationId, setConversationId] = useState<string | null>(() =>
     crypto.randomUUID(),
   )
@@ -782,15 +917,12 @@ function Workspace({
 
     async function loadConversations() {
       try {
-        const currentUser = auth.currentUser
-        if (!currentUser) throw new Error('Please sign in again.')
-
-        const token = await currentUser.getIdToken()
-        const response = await fetch('/chat/conversations', {
-          headers: { Authorization: `Bearer ${token}` },
-          signal: controller.signal,
-        })
-        if (!response.ok) throw new Error('Could not load recent chats.')
+        const response = await fetchChatHistory(user, '/chat/conversations', controller.signal)
+        if (!response.ok) {
+          throw new Error(response.status === 401
+            ? 'Could not verify your session. Try loading chats again.'
+            : 'Could not load recent chats.')
+        }
 
         const data: ConversationSummary[] = await response.json()
         if (!controller.signal.aborted) {
@@ -811,24 +943,17 @@ function Workspace({
 
     void loadConversations()
     return () => controller.abort()
-  }, [])
+  }, [user, conversationListAttempt])
 
   useEffect(() => {
     const controller = new AbortController()
 
     async function loadConversation() {
       try {
-        const currentUser = auth.currentUser
-        if (!currentUser) throw new Error('Please sign in again.')
-
-        const token = await currentUser.getIdToken()
         const path = conversationId
           ? `/chat?${new URLSearchParams({ conversation_id: conversationId })}`
           : '/chat'
-        const response = await fetch(path, {
-          headers: { Authorization: `Bearer ${token}` },
-          signal: controller.signal,
-        })
+        const response = await fetchChatHistory(user, path, controller.signal)
         if (!response.ok) throw new Error('Could not load this chat.')
 
         const turns: Array<{
@@ -839,11 +964,20 @@ function Workspace({
           files?: GeneratedFile[]
           images?: string[]
           sources?: SearchResponse['results']
+          pdf_sources?: PdfSource[]
+          pdf_document?: AttachedPdf | null
+          presentation_id?: string | null
         }> = await response.json()
         if (!controller.signal.aborted) {
           const latest = turns.at(-1)
           if (latest) setSelectedAgent(latest.agent)
-          const files = [...turns].reverse().find((turn) => turn.files?.length)?.files ?? []
+          const newestFirst = [...turns].reverse()
+          const document = newestFirst.find((turn) => turn.pdf_document)?.pdf_document
+          if (document) {
+            const key = conversationId ?? 'earlier'
+            setPdfByConversation((current) => ({ ...current, [key]: document }))
+          }
+          const files = newestFirst.find((turn) => turn.files?.length)?.files ?? []
           setCodingFiles(files)
           setActiveFile(files[0]?.name ?? '')
           setMessages(
@@ -860,6 +994,8 @@ function Workspace({
                 images: turn.images,
                 sources: turn.sources,
                 files: turn.files,
+                pdfSources: turn.pdf_sources,
+                presentationId: turn.presentation_id,
               },
             ]),
           )
@@ -879,7 +1015,7 @@ function Workspace({
 
     void loadConversation()
     return () => controller.abort()
-  }, [conversationId])
+  }, [conversationId, user])
 
   function resetConversation() {
     setMessages([])
@@ -963,15 +1099,50 @@ function Workspace({
     }
   }
 
+  function recordSavedConversation(targetId: string | null, text: string) {
+    if (targetId !== conversationId) {
+      setHistoryLoading(true)
+      setConversationId(targetId)
+    }
+    setConversations((current) => {
+      const existing = current.find((conversation) => conversation.id === targetId)
+      const updated = {
+        id: targetId,
+        title: existing?.title ?? (targetId ? text.replace(/\s+/g, ' ').slice(0, 60) : 'Earlier chat'),
+        updated_at: new Date().toISOString(),
+        pinned: existing?.pinned ?? false,
+      }
+      return [updated, ...current.filter((conversation) => conversation.id !== targetId)]
+        .sort((a, b) => Number(b.pinned) - Number(a.pinned))
+    })
+  }
+
+  async function downloadSavedPresentation(message: WorkspaceMessage) {
+    if (message.presentation) {
+      downloadPresentation(message.presentation)
+      return
+    }
+
+    if (!message.presentationId) return
+
+    setError('')
+    try {
+      const response = await fetchChatHistory(
+        user,
+        `/ppt/download/${encodeURIComponent(message.presentationId)}`,
+        new AbortController().signal,
+      )
+      if (!response.ok) throw new Error('Could not download the saved presentation.')
+      downloadPresentation(await response.blob())
+    } catch (error) {
+      setError(error instanceof Error ? error.message : 'Could not download the presentation.')
+    }
+  }
+
   async function sendMessage(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
     const text = draft.trim()
     if (!text || isSending || historyLoading) return
-
-    if (selectedAgent === 'ppt') {
-      setError('PPT agent is not connected yet.')
-      return
-    }
 
     if (selectedAgent === 'pdf' && !pendingPdf && !attachedPdf) {
       setError('Attach a PDF before asking a question.')
@@ -994,8 +1165,31 @@ function Workspace({
       if (!currentUser) throw new Error('Please sign in again.')
 
       const token = await currentUser.getIdToken()
+      const agent = selectedAgent === 'auto'
+        ? await chooseSpecialist(text, Boolean(pendingPdf || attachedPdf), token)
+        : selectedAgent
 
-      if (selectedAgent === 'pdf') {
+      if (auth.currentUser !== currentUser) throw new Error('Your sign-in session changed.')
+
+      if (agent === 'ppt') {
+        const targetId = conversationId ?? crypto.randomUUID()
+        const count = selectedAgent === 'auto' ? requestedSlideCount(text) : slideCount
+        const presentation = await generatePresentation(text, count, token, targetId)
+        setMessages((current) => [
+          ...current,
+          {
+            id: crypto.randomUUID(),
+            role: 'assistant',
+            content: `Your ${count}-slide presentation is ready.`,
+            presentation,
+          },
+        ])
+        recordSavedConversation(targetId, text)
+        return
+      }
+
+      if (agent === 'pdf') {
+        const targetId = conversationId ?? crypto.randomUUID()
         let document = attachedPdf
         if (pendingPdf) {
           const form = new FormData()
@@ -1012,8 +1206,9 @@ function Workspace({
 
         if (!document) throw new Error('Attach a PDF before asking a question.')
 
+        const params = new URLSearchParams({ conversation_id: targetId })
         const result = await postPdf<PdfAnswer>(
-          `/documents/${encodeURIComponent(document.id)}/ask`,
+          `/documents/${encodeURIComponent(document.id)}/ask?${params}`,
           token,
           JSON.stringify({ question: text }),
         )
@@ -1026,17 +1221,18 @@ function Workspace({
             pdfSources: result.sources,
           },
         ])
+        recordSavedConversation(targetId, text)
         return
       }
 
-      const route = selectedAgent === 'coding' ? '/coding'
-        : selectedAgent === 'search' ? '/search' : '/chat'
+      const route = agent === 'coding' ? '/coding'
+        : agent === 'search' ? '/search' : '/chat'
       const targetId = conversationId ?? (route === '/chat' ? null : crypto.randomUUID())
       const endpoint = targetId
         ? `${route}?${new URLSearchParams({ conversation_id: targetId })}`
         : route
       const body =
-        selectedAgent === 'search'
+        agent === 'search'
           ? { query: text, include_images: true }
           : { message: text }
       const response = await fetch(endpoint, {
@@ -1053,7 +1249,7 @@ function Workspace({
         const detail =
           typeof responseBody?.detail === 'string'
             ? responseBody.detail
-            : `The ${selectedAgent} agent is unavailable.`
+            : `The ${agent} agent is unavailable.`
         throw new Error(detail)
       }
 
@@ -1061,7 +1257,7 @@ function Workspace({
       let responseImages: string[] = []
       let responseFiles: GeneratedFile[] = []
       let responseSources: SearchResponse['results'] = []
-      if (selectedAgent === 'coding') {
+      if (agent === 'coding') {
         const data: CodingResponse = await response.json()
         reply = data.reply
         responseFiles = data.files
@@ -1071,7 +1267,7 @@ function Workspace({
           setPanelMode('code')
           setPreviewOpen(true)
         }
-      } else if (selectedAgent === 'search') {
+      } else if (agent === 'search') {
         const data: SearchResponse = await response.json()
         responseImages = data.images
         responseSources = data.results
@@ -1092,21 +1288,7 @@ function Workspace({
           files: responseFiles,
         },
       ])
-      if (targetId !== conversationId) {
-        setHistoryLoading(true)
-        setConversationId(targetId)
-      }
-      setConversations((current) => {
-        const existing = current.find((conversation) => conversation.id === targetId)
-        const updated = {
-          id: targetId,
-          title: existing?.title ?? (targetId ? text.replace(/\s+/g, ' ').slice(0, 60) : 'Earlier chat'),
-          updated_at: new Date().toISOString(),
-          pinned: existing?.pinned ?? false,
-        }
-        return [updated, ...current.filter((conversation) => conversation.id !== targetId)]
-          .sort((a, b) => Number(b.pinned) - Number(a.pinned))
-      })
+      recordSavedConversation(targetId, text)
     } catch (requestError) {
       setMessages((current) =>
         current.filter((message) => message.id !== userMessage.id),
@@ -1166,7 +1348,22 @@ function Workspace({
               <p className="px-2 py-3 text-sm text-zinc-500">Loading chats…</p>
             )}
             {conversationStatus === 'error' && (
-              <p className="px-2 py-3 text-sm text-red-300">Could not load chats.</p>
+              <div className="px-2 py-3 text-sm text-red-300">
+                <p>Could not load chats.</p>
+                <Button
+                  className="mt-2"
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={() => {
+                    setError('')
+                    setConversationStatus('loading')
+                    setConversationListAttempt((attempt) => attempt + 1)
+                  }}
+                >
+                  Retry
+                </Button>
+              </div>
             )}
             {conversationStatus === 'ready' && conversations.length === 0 && (
               <p className="px-2 py-3 text-sm text-zinc-500">No saved chats yet.</p>
@@ -1345,6 +1542,16 @@ function Workspace({
                               ))}
                             </ul>
                           )}
+                          {(message.presentation || message.presentationId) && (
+                            <Button
+                              type="button"
+                              className="mt-2 border-white/15 bg-[#0d1118] text-zinc-100 hover:bg-[#1a1f29]"
+                              variant="outline"
+                              onClick={() => void downloadSavedPresentation(message)}
+                            >
+                              <Presentation className="size-4" /> Download PowerPoint
+                            </Button>
+                          )}
                           {!!message.pdfSources?.length && (
                             <details className="mt-2 rounded-lg border border-white/10 px-3 py-2 text-sm text-zinc-300">
                               <summary className="cursor-pointer text-blue-300">View sources</summary>
@@ -1428,7 +1635,23 @@ function Workspace({
                   })}
                 </div>
 
-                {selectedAgent === 'pdf' && (
+                {selectedAgent === 'ppt' && (
+                  <label className="mb-2 flex w-fit items-center gap-2 text-sm text-zinc-300">
+                    Slides
+                    <select
+                      className="rounded-md border border-white/15 bg-[#0d1118] px-2 py-1 text-zinc-100"
+                      value={slideCount}
+                      disabled={isSending || historyLoading}
+                      onChange={(event) => setSlideCount(Number(event.target.value))}
+                    >
+                      {Array.from({ length: 9 }, (_, index) => index + 2).map((count) => (
+                        <option key={count} value={count}>{count}</option>
+                      ))}
+                    </select>
+                  </label>
+                )}
+
+                {(selectedAgent === 'pdf' || (selectedAgent === 'auto' && (pendingPdf || attachedPdf))) && (
                   <p className="mb-2 min-w-0 truncate text-sm text-zinc-300" role="status">
                     {pendingPdf
                       ? `Ready to upload: ${pendingPdf.name}`
@@ -1445,11 +1668,16 @@ function Workspace({
                   <textarea
                     className="max-h-32 min-h-11 min-w-0 flex-1 resize-none overflow-hidden bg-transparent px-3 py-3 text-sm text-zinc-100 outline-none placeholder:text-zinc-600"
                     rows={1}
-                    placeholder={selectedAgent === 'pdf' ? 'Ask a question about your PDF...' : 'Ask anything...'}
+                    placeholder={
+                      selectedAgent === 'pdf' ? 'Ask a question about your PDF...'
+                        : selectedAgent === 'ppt' ? 'Enter a presentation topic...'
+                          : 'Ask anything...'
+                    }
+                    maxLength={selectedAgent === 'ppt' ? 500 : undefined}
                     value={draft}
                     onChange={(event) => setDraft(event.target.value)}
                   />
-                  {selectedAgent === 'pdf' && (
+                  {(selectedAgent === 'pdf' || selectedAgent === 'auto') && (
                     <label className="relative grid size-9 shrink-0 place-items-center rounded-md text-zinc-400 hover:bg-white/5 focus-within:ring-2 focus-within:ring-blue-400">
                       <Paperclip className="size-5" aria-hidden="true" />
                       <input
@@ -1614,7 +1842,7 @@ export default function App() {
   }
 
   if (user && page === 'workspace') {
-    return <Workspace user={user} onLogout={logout} />
+    return <Workspace key={user.uid} user={user} onLogout={logout} />
   }
 
   if (page === 'login' || page === 'signup') {

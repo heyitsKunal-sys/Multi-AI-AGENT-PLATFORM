@@ -34,6 +34,16 @@ class ChatResponse(BaseModel):
     reply: str
 
 
+class SavedPdfSource(BaseModel):
+    page_number: int
+    text: str
+
+
+class SavedPdfDocument(BaseModel):
+    id: str
+    name: str
+
+
 class SavedTurn(BaseModel):
     id: str
     message: str
@@ -42,6 +52,9 @@ class SavedTurn(BaseModel):
     files: list[dict[str, str]] = Field(default_factory=list)
     images: list[str] = Field(default_factory=list)
     sources: list[dict[str, str]] = Field(default_factory=list)
+    pdf_sources: list[SavedPdfSource] = Field(default_factory=list)
+    pdf_document: SavedPdfDocument | None = None
+    presentation_id: str | None = None
 
 
 def save_turn(
@@ -66,7 +79,10 @@ def save_turn(
 def load_recent_turns(user_id: str, conversation_id: str | None, limit: int):
     try:
         return list(
-            chat_turns.find({"user_id": user_id, "conversation_id": conversation_id})
+            chat_turns.find(
+                {"user_id": user_id, "conversation_id": conversation_id},
+                {"presentation_bytes": 0},
+            )
             .sort(recent_turns_sort)
             .limit(limit)
         )
@@ -136,6 +152,9 @@ def get_chat_history(
             id=str(turn["_id"]), message=turn["message"], reply=turn["reply"],
             agent=turn.get("agent", "chat"), files=turn.get("files", []),
             images=turn.get("images", []), sources=turn.get("sources", []),
+            pdf_sources=turn.get("pdf_sources", []),
+            pdf_document=turn.get("pdf_document"),
+            presentation_id=turn.get("presentation_id"),
         )
         for turn in reversed(latest_turns)
     ]
