@@ -58,6 +58,8 @@ type WorkspaceMessage = {
   role: 'user' | 'assistant'
   content: string
   images?: string[]
+  sources?: SearchResponse['results']
+  files?: GeneratedFile[]
 }
 
 type GeneratedFile = {
@@ -96,36 +98,6 @@ const workspaceAgents = [
   { id: 'ppt' as AgentId, label: 'PPT', icon: Presentation },
   { id: 'search' as AgentId, label: 'Search', icon: Search },
 ]
-
-const workspaceEmptyStates: Record<
-  AgentId,
-  { title: string; description: string }
-> = {
-  auto: {
-    title: 'How can I help?',
-    description: 'Describe any task and Auto Agent will choose the right specialist.',
-  },
-  chat: {
-    title: 'What are you thinking about?',
-    description: 'Ask a question, explore an idea, or continue a conversation.',
-  },
-  coding: {
-    title: 'What should we build?',
-    description: 'Describe an app, component, or bug to start coding.',
-  },
-  search: {
-    title: 'What should we research?',
-    description: 'Search the web and get answers with useful sources.',
-  },
-  pdf: {
-    title: 'What would you like to do with your PDF?',
-    description: 'Analyze, summarize, or create document-ready content.',
-  },
-  ppt: {
-    title: 'What presentation should we create?',
-    description: 'Turn an outline or idea into a structured presentation.',
-  },
-}
 
 
 
@@ -688,6 +660,35 @@ function LandingPage({
   )
 }
 
+function buildPreview(files: GeneratedFile[]): string | null {
+  const entry = files.find((file) => file.name.toLowerCase() === 'index.html')
+    ?? files.find((file) => file.language === 'html')
+  if (!entry) return null
+
+  const document = new DOMParser().parseFromString(entry.content, 'text/html')
+  document.querySelectorAll('base, meta[http-equiv]').forEach((node) => node.remove())
+
+  const policy = document.createElement('meta')
+  policy.httpEquiv = 'Content-Security-Policy'
+  policy.content = "default-src 'none'; script-src 'unsafe-inline' data:; style-src 'unsafe-inline' data:; img-src data:; font-src data:; base-uri 'none'; form-action 'none'"
+  document.head.prepend(policy)
+
+  for (const element of Array.from(document.querySelectorAll('script[src], link[rel="stylesheet"][href]'))) {
+    const isScript = element.tagName === 'SCRIPT'
+    const attribute = isScript ? 'src' : 'href'
+    const filename = element.getAttribute(attribute)?.replace(/^\.\//, '')
+    const file = files.find((item) =>
+      item.name === filename && item.language === (isScript ? 'javascript' : 'css'),
+    )
+    if (file) {
+      const mime = isScript ? 'text/javascript' : 'text/css'
+      element.setAttribute(attribute, `data:${mime};charset=utf-8,${encodeURIComponent(file.content)}`)
+    }
+  }
+
+  return '<!doctype html>' + document.documentElement.outerHTML
+}
+
 function Workspace({
   user,
   onLogout,
@@ -699,6 +700,9 @@ function Workspace({
   const [draft, setDraft] = useState('')
   const [sidebarOpen, setSidebarOpen] = useState(false)
   const [previewOpen, setPreviewOpen] = useState(false)
+  const [panelMode, setPanelMode] = useState<'code' | 'preview'>('code')
+  const [panelExpanded, setPanelExpanded] = useState(false)
+  const [historyLoading, setHistoryLoading] = useState(true)
   const [activeFile, setActiveFile] = useState('')
   const [messages, setMessages] = useState<WorkspaceMessage[]>([])
   const [codingFiles, setCodingFiles] = useState<GeneratedFile[]>([])
@@ -713,6 +717,7 @@ function Workspace({
   )
   const codingActive = selectedAgent === 'coding'
   const selectedFile = codingFiles.find((file) => file.name === activeFile)
+  const previewDocument = previewOpen && panelMode === 'preview' ? buildPreview(codingFiles) : null
 
   useEffect(() => {
     const controller = new AbortController()
@@ -751,8 +756,6 @@ function Workspace({
   }, [])
 
   useEffect(() => {
-    if (selectedAgent !== 'chat' && selectedAgent !== 'auto') return
-
     const controller = new AbortController()
 
     async function loadConversation() {
@@ -770,9 +773,21 @@ function Workspace({
         })
         if (!response.ok) throw new Error('Could not load this chat.')
 
-        const turns: Array<{ id: string; message: string; reply: string }> =
-          await response.json()
+        const turns: Array<{
+          id: string
+          message: string
+          reply: string
+          agent: AgentId
+          files?: GeneratedFile[]
+          images?: string[]
+          sources?: SearchResponse['results']
+        }> = await response.json()
         if (!controller.signal.aborted) {
+          const latest = turns.at(-1)
+          if (latest) setSelectedAgent(latest.agent)
+          const files = [...turns].reverse().find((turn) => turn.files?.length)?.files ?? []
+          setCodingFiles(files)
+          setActiveFile(files[0]?.name ?? '')
           setMessages(
             turns.flatMap((turn) => [
               {
@@ -784,6 +799,9 @@ function Workspace({
                 id: `${turn.id}-assistant`,
                 role: 'assistant' as const,
                 content: turn.reply,
+                images: turn.images,
+                sources: turn.sources,
+                files: turn.files,
               },
             ]),
           )
@@ -796,23 +814,28 @@ function Workspace({
               : 'Could not load this chat.',
           )
         }
+      } finally {
+        if (!controller.signal.aborted) setHistoryLoading(false)
       }
     }
 
     void loadConversation()
     return () => controller.abort()
-  }, [conversationId, selectedAgent])
+  }, [conversationId])
 
   function resetConversation() {
     setMessages([])
     setCodingFiles([])
     setActiveFile('')
     setPreviewOpen(false)
+    setPanelMode('code')
+    setPanelExpanded(false)
     setDraft('')
     setError('')
   }
 
   function startNewChat() {
+    setHistoryLoading(true)
     setConversationId(crypto.randomUUID())
     resetConversation()
   }
@@ -884,7 +907,7 @@ function Workspace({
   async function sendMessage(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
     const text = draft.trim()
-    if (!text || isSending) return
+    if (!text || isSending || historyLoading) return
 
     if (selectedAgent === 'pdf' || selectedAgent === 'ppt') {
       setError(`${selectedAgent.toUpperCase()} agent is not connected yet.`)
@@ -907,14 +930,12 @@ function Workspace({
       if (!currentUser) throw new Error('Please sign in again.')
 
       const token = await currentUser.getIdToken()
-      const endpoint =
-        selectedAgent === 'coding'
-          ? '/coding'
-          : selectedAgent === 'search'
-            ? '/search'
-            : conversationId
-              ? `/chat?${new URLSearchParams({ conversation_id: conversationId })}`
-              : '/chat'
+      const route = selectedAgent === 'coding' ? '/coding'
+        : selectedAgent === 'search' ? '/search' : '/chat'
+      const targetId = conversationId ?? (route === '/chat' ? null : crypto.randomUUID())
+      const endpoint = targetId
+        ? `${route}?${new URLSearchParams({ conversation_id: targetId })}`
+        : route
       const body =
         selectedAgent === 'search'
           ? { query: text, include_images: true }
@@ -939,25 +960,23 @@ function Workspace({
 
       let reply = ''
       let responseImages: string[] = []
+      let responseFiles: GeneratedFile[] = []
+      let responseSources: SearchResponse['results'] = []
       if (selectedAgent === 'coding') {
         const data: CodingResponse = await response.json()
         reply = data.reply
-        setCodingFiles(data.files)
-        setPreviewOpen(true)
-        if (data.files.length > 0) {
-          setActiveFile(data.files[0].name)
-        } else {
-          setActiveFile('')
+        responseFiles = data.files
+        if (responseFiles.length > 0) {
+          setCodingFiles(responseFiles)
+          setActiveFile(responseFiles[0].name)
+          setPanelMode('code')
+          setPreviewOpen(true)
         }
       } else if (selectedAgent === 'search') {
         const data: SearchResponse = await response.json()
         responseImages = data.images
+        responseSources = data.results
         reply = data.answer || 'Here are the most relevant results.'
-        if (data.results.length > 0) {
-          reply += `\n\n${data.results
-            .map((result, index) => `${index + 1}. ${result.title}\n${result.url}`)
-            .join('\n\n')}`
-        }
       } else {
         const data: { reply: string } = await response.json()
         reply = data.reply
@@ -969,26 +988,26 @@ function Workspace({
           id: crypto.randomUUID(),
           role: 'assistant',
           content: reply,
-          images: responseImages.length > 0 ? responseImages : undefined,
+          images: responseImages,
+          sources: responseSources,
+          files: responseFiles,
         },
       ])
-      if (selectedAgent === 'chat' || selectedAgent === 'auto') {
-        setConversations((current) => {
-          const id = conversationId
-          const withoutCurrent = current.filter(
-            (conversation) => conversation.id !== id,
-          )
-          return [
-            {
-              id,
-              title: text,
-              updated_at: new Date().toISOString(),
-              pinned: false,
-            },
-            ...withoutCurrent,
-          ]
-        })
+      if (targetId !== conversationId) {
+        setHistoryLoading(true)
+        setConversationId(targetId)
       }
+      setConversations((current) => {
+        const existing = current.find((conversation) => conversation.id === targetId)
+        const updated = {
+          id: targetId,
+          title: existing?.title ?? (targetId ? text.replace(/\s+/g, ' ').slice(0, 60) : 'Earlier chat'),
+          updated_at: new Date().toISOString(),
+          pinned: existing?.pinned ?? false,
+        }
+        return [updated, ...current.filter((conversation) => conversation.id !== targetId)]
+          .sort((a, b) => Number(b.pinned) - Number(a.pinned))
+      })
     } catch (requestError) {
       setMessages((current) =>
         current.filter((message) => message.id !== userMessage.id),
@@ -1036,6 +1055,7 @@ function Workspace({
           <Button
             className="h-11 w-full bg-blue-600 text-white hover:bg-blue-500"
             onClick={startNewChat}
+            disabled={isSending}
           >
             <Plus className="size-5" /> New chat
           </Button>
@@ -1065,12 +1085,13 @@ function Workspace({
                   type="button"
                   className="flex min-w-0 flex-1 items-center gap-3 px-3 py-3 text-left text-sm"
                   title={conversation.title}
+                  disabled={isSending}
                   onClick={() => {
-                    setConversationId(conversation.id)
-                    setSelectedAgent('chat')
-                    setCodingFiles([])
-                    setPreviewOpen(false)
-                    setError('')
+                    if (conversation.id !== conversationId) {
+                      resetConversation()
+                      setHistoryLoading(true)
+                      setConversationId(conversation.id)
+                    }
                     setSidebarOpen(false)
                   }}
                 >
@@ -1092,6 +1113,7 @@ function Workspace({
                     variant="ghost"
                     size="icon"
                     className="text-zinc-500 hover:bg-red-500/10 hover:text-red-300"
+                    disabled={isSending}
                     onClick={() => void deleteConversation(conversation)}
                     aria-label="Delete chat"
                     title="Delete chat"
@@ -1138,11 +1160,11 @@ function Workspace({
               <p className="text-xs text-zinc-500">Your private AI workspace</p>
             </div>
           </div>
-          {codingActive && codingFiles.length > 0 && (
+          {codingFiles.length > 0 && (
             <Button
-              className="lg:hidden"
               variant="outline"
               size="sm"
+              className="border-white/15 bg-[#0d1118] text-zinc-100 hover:border-white/25 hover:bg-[#1a1f29] hover:text-white"
               onClick={() => setPreviewOpen((open) => !open)}
             >
               <Code2 className="size-4" /> Preview
@@ -1161,10 +1183,12 @@ function Workspace({
                         {codingActive ? <Code2 className="size-6" /> : <Sparkles className="size-6" />}
                       </span>
                       <h1 className="mt-4 text-2xl font-semibold tracking-tight sm:text-3xl">
-                        {workspaceEmptyStates[selectedAgent].title}
+                        {codingActive ? 'What should we build?' : 'How can I help?'}
                       </h1>
                       <p className="mt-2 text-sm text-zinc-500">
-                        {workspaceEmptyStates[selectedAgent].description}
+                        {codingActive
+                          ? 'Describe an app, component, or bug to start coding.'
+                          : 'Choose an agent or let Auto Agent decide.'}
                       </p>
                     </div>
                   </div>
@@ -1213,6 +1237,32 @@ function Workspace({
                               ))}
                             </div>
                           )}
+                          {!!message.sources?.length && (
+                            <ul className="mt-2 space-y-1 text-sm text-blue-300">
+                              {message.sources.map((source, index) => (
+                                <li key={`${source.url}-${index}`}>
+                                  <a href={source.url} target="_blank" rel="noreferrer" className="underline">
+                                    {source.title}
+                                  </a>
+                                </li>
+                              ))}
+                            </ul>
+                          )}
+                          {!!message.files?.length && (
+                            <Button
+                              className="mt-2 border-white/15 bg-[#0d1118] text-zinc-100 hover:border-white/25 hover:bg-[#1a1f29] hover:text-white"
+                              variant="outline"
+                              onClick={() => {
+                                const files = message.files ?? []
+                                setCodingFiles(files)
+                                setActiveFile(files[0]?.name ?? '')
+                                setPanelMode('code')
+                                setPreviewOpen(true)
+                              }}
+                            >
+                              Open files
+                            </Button>
+                          )}
                           {message.role === 'assistant' && (
                             <div className="mt-2 flex gap-1 text-zinc-500">
                               <Button variant="ghost" size="icon" aria-label="Copy response">
@@ -1256,10 +1306,10 @@ function Workspace({
                             : 'border-white/8 bg-[#0d1118] text-zinc-400 hover:bg-white/[0.055] hover:text-zinc-100'
                         }`}
                         key={agent.id}
+                        disabled={isSending || historyLoading}
                         onClick={() => {
                           setSelectedAgent(agent.id)
                           setError('')
-                          resetConversation()
                         }}
                       >
                         <Icon className="size-4" /> {agent.label}
@@ -1289,7 +1339,7 @@ function Workspace({
                     className="bg-blue-600 text-white hover:bg-blue-500"
                     size="icon"
                     type="submit"
-                    disabled={!draft.trim() || isSending}
+                    disabled={!draft.trim() || isSending || historyLoading}
                     aria-label="Send message"
                   >
                     {isSending ? <LoaderCircle className="size-4 animate-spin" /> : <Send className="size-4" />}
@@ -1299,17 +1349,19 @@ function Workspace({
             </div>
           </section>
 
-          {codingActive && previewOpen && (
-            <aside className="fixed inset-y-0 right-0 z-40 flex w-full max-w-2xl flex-col border-l border-white/8 bg-[#0b0e14] lg:static lg:w-[48%] lg:max-w-none">
+          {previewOpen && (
+            <aside className={`fixed inset-y-0 right-0 z-40 flex w-full flex-col border-l border-white/8 bg-[#0b0e14] ${panelExpanded ? '' : 'max-w-2xl lg:static lg:w-[48%] lg:max-w-none'}`}>
               <div className="flex h-14 items-center justify-between border-b border-white/8 px-4">
                 <div className="flex items-center gap-1">
-                  <span className="inline-flex items-center gap-2 rounded-lg bg-white/[0.055] px-3 py-2 text-sm text-zinc-100">
+                  <Button variant={panelMode === 'code' ? 'secondary' : 'ghost'} aria-pressed={panelMode === 'code'} onClick={() => setPanelMode('code')}>
                     <Code2 className="size-4" /> Code
-                  </span>
-                  <span className="px-3 py-2 text-sm text-zinc-500">Preview</span>
+                  </Button>
+                  <Button variant={panelMode === 'preview' ? 'secondary' : 'ghost'} aria-pressed={panelMode === 'preview'} onClick={() => setPanelMode('preview')}>
+                    Preview
+                  </Button>
                 </div>
                 <div className="flex items-center gap-1">
-                  <Button variant="ghost" size="icon" aria-label="Expand preview">
+                  <Button variant="ghost" size="icon" aria-label={panelExpanded ? 'Restore panel size' : 'Expand preview'} onClick={() => setPanelExpanded((expanded) => !expanded)}>
                     <Maximize2 className="size-4" />
                   </Button>
                   <Button
@@ -1323,6 +1375,21 @@ function Workspace({
                 </div>
               </div>
 
+              {panelMode === 'preview' ? (
+                previewDocument ? (
+                  <iframe
+                    title="Generated app preview"
+                    className="min-h-0 w-full flex-1 bg-white"
+                    sandbox="allow-scripts"
+                    referrerPolicy="no-referrer"
+                    srcDoc={previewDocument}
+                  />
+                ) : (
+                  <p className="p-6 text-sm text-zinc-400">
+                    Preview needs an HTML file. Use Code to inspect the generated files.
+                  </p>
+                )
+              ) : (
               <div className="flex min-h-0 flex-1">
                 <div className="w-44 shrink-0 border-r border-white/8 p-3">
                   <p className="px-2 pb-3 text-xs font-medium text-zinc-500">Files</p>
@@ -1363,6 +1430,7 @@ function Workspace({
                   )}
                 </div>
               </div>
+              )}
             </aside>
           )}
         </div>

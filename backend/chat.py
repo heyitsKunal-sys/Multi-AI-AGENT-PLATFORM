@@ -38,6 +38,29 @@ class SavedTurn(BaseModel):
     id: str
     message: str
     reply: str
+    agent: str = "chat"
+    files: list[dict[str, str]] = Field(default_factory=list)
+    images: list[str] = Field(default_factory=list)
+    sources: list[dict[str, str]] = Field(default_factory=list)
+
+
+def save_turn(
+    user_id: str,
+    conversation_id: str | None,
+    message: str,
+    reply: str,
+    *,
+    agent: str = "chat",
+    **artifacts,
+) -> None:
+    try:
+        chat_turns.insert_one({
+            "user_id": user_id, "conversation_id": conversation_id,
+            "message": message, "reply": reply, "agent": agent,
+            "created_at": datetime.now(timezone.utc), **artifacts,
+        })
+    except PyMongoError as exc:
+        raise HTTPException(status_code=503, detail="Could not save the chat turn.") from exc
 
 
 def load_recent_turns(user_id: str, conversation_id: str | None, limit: int):
@@ -109,7 +132,11 @@ def get_chat_history(
     latest_turns = load_recent_turns(user["uid"], conversation_key, 50)
 
     return [
-        SavedTurn(id=str(turn["_id"]), message=turn["message"], reply=turn["reply"])
+        SavedTurn(
+            id=str(turn["_id"]), message=turn["message"], reply=turn["reply"],
+            agent=turn.get("agent", "chat"), files=turn.get("files", []),
+            images=turn.get("images", []), sources=turn.get("sources", []),
+        )
         for turn in reversed(latest_turns)
     ]
 
@@ -178,20 +205,5 @@ def send_message(
             detail="Chat provider returned an empty reply.",
         )
 
-    try:
-        chat_turns.insert_one(
-            {
-                "user_id": user_id,
-                "conversation_id": conversation_key,
-                "message": request.message,
-                "reply": reply,
-                "created_at": datetime.now(timezone.utc),
-            }
-        )
-    except PyMongoError as exc:
-        raise HTTPException(
-            status_code=503,
-            detail="Could not save the chat turn.",
-        ) from exc
-
+    save_turn(user_id, conversation_key, request.message, reply)
     return ChatResponse(reply=reply)

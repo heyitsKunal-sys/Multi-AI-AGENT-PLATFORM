@@ -1,3 +1,4 @@
+from uuid import UUID
 from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -5,7 +6,7 @@ from groq import APIError, RateLimitError
 from pydantic import BaseModel, Field, ValidationError
 
 from auth_routes import get_current_user
-from chat import client, model
+from chat import client, model, save_turn
 
 router = APIRouter(tags=["Coding Agent"])
 
@@ -57,9 +58,12 @@ class CodingResponse(BaseModel):
 @router.post(
     "/coding",
     response_model=CodingResponse,
-    dependencies=[Depends(get_current_user)],
 )
-def generate_code(request: CodingRequest) -> CodingResponse:
+def generate_code(
+    request: CodingRequest,
+    conversation_id: UUID | None = None,
+    user: dict = Depends(get_current_user),
+) -> CodingResponse:
     message = request.message.strip()
     if not message:
         raise HTTPException(status_code=422, detail="Enter a coding request.")
@@ -106,4 +110,9 @@ def generate_code(request: CodingRequest) -> CodingResponse:
     if len(filenames) != len(result.files):
         raise HTTPException(status_code=502, detail="The model returned duplicate filenames.")
 
+    if conversation_id is not None:
+        save_turn(
+            user["uid"], str(conversation_id), message, result.reply,
+            agent="coding", files=[file.model_dump() for file in result.files],
+        )
     return result

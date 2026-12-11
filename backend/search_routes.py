@@ -1,6 +1,7 @@
 import hashlib
 import json
 import os
+from uuid import UUID
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Response
@@ -9,6 +10,7 @@ from redis import Redis
 from redis.exceptions import RedisError
 
 from auth_routes import get_current_user
+from chat import save_turn
 
 router = APIRouter(tags=["Search Agent"])
 
@@ -84,21 +86,14 @@ def fetch_tavily_results(query: str, include_images: bool) -> SearchResponse:
         ) from exc
 
 
-@router.post("/search", response_model=SearchResponse)
-def search_web(
-    request: SearchRequest,
-    response: Response,
-    user: dict = Depends(get_current_user),
+def cached_search(
+    request: SearchRequest, response: Response, user_id: str, query: str,
 ) -> SearchResponse:
-    query = request.query.strip()
-    if not query:
-        raise HTTPException(status_code=422, detail="Enter a search query.")
-
     if search_cache is None:
         response.headers["X-Cache"] = "BYPASS"
         return fetch_tavily_results(query, request.include_images)
 
-    cache_input = json.dumps([user["uid"], query, request.include_images])
+    cache_input = json.dumps([user_id, query, request.include_images])
     digest = hashlib.sha256(cache_input.encode("utf-8")).hexdigest()
     cache_key = f"benchwork:search:v1:{digest}"
 
@@ -130,4 +125,25 @@ def search_web(
     else:
         response.headers["X-Cache"] = "MISS"
 
+    return result
+
+@router.post("/search", response_model=SearchResponse)
+def search_web(
+    request: SearchRequest,
+    response: Response,
+    conversation_id: UUID | None = None,
+    user: dict = Depends(get_current_user),
+) -> SearchResponse:
+    query = request.query.strip()
+    if not query:
+        raise HTTPException(status_code=422, detail="Enter a search query.")
+
+    result = cached_search(request, response, user["uid"], query)
+    if conversation_id is not None:
+        save_turn(
+            user["uid"], str(conversation_id), query,
+            result.answer or "Here are the most relevant results.",
+            agent="search", images=[str(url) for url in result.images],
+            sources=[source.model_dump(mode="json") for source in result.results],
+        )
     return result

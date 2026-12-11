@@ -11,6 +11,7 @@ from chat import router as chat_router
 from coding_routes import router as coding_router
 from conversations import router as conversations_router
 from db import database
+from document_routes import router as document_router
 from search_routes import router as search_router
 
 app = FastAPI(title="BenchWork")
@@ -19,6 +20,7 @@ app.include_router(chat_router)
 app.include_router(conversations_router)
 app.include_router(search_router)
 app.include_router(coding_router)
+app.include_router(document_router)
 
 
 @app.get("/health")
