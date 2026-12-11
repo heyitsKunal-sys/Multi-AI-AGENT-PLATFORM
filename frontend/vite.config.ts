@@ -15,6 +15,7 @@ export default defineConfig({
       '/chat': 'http://127.0.0.1:8000',
       '/coding': 'http://127.0.0.1:8000',
       '/search': 'http://127.0.0.1:8000',
+      '/documents': 'http://127.0.0.1:8000',
     },
   },
 });

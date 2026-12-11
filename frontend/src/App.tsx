@@ -60,6 +60,7 @@ type WorkspaceMessage = {
   images?: string[]
   sources?: SearchResponse['results']
   files?: GeneratedFile[]
+  pdfSources?: PdfSource[]
 }
 
 type GeneratedFile = {
@@ -83,6 +84,30 @@ type SearchResponse = {
   }>
 }
 
+type PdfSource = { page_number: number; text: string }
+type PdfAnswer = { answer: string; sources: PdfSource[] }
+type IndexedPdf = { document_id: string; page_count: number }
+type AttachedPdf = { id: string; name: string }
+
+async function postPdf<T>(path: string, token: string, body: FormData | string): Promise<T> {
+  const response = await fetch(path, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      ...(typeof body === 'string' ? { 'Content-Type': 'application/json' } : {}),
+    },
+    body,
+  })
+
+  const data = await response.json().catch(() => null)
+  if (!response.ok || data === null) {
+    const detail = typeof data?.detail === 'string' ? data.detail : null
+    throw new Error(detail ?? `PDF request failed (HTTP ${response.status}).`)
+  }
+
+  return data as T
+}
+
 type ConversationSummary = {
   id: string | null
   title: string
@@ -99,6 +124,35 @@ const workspaceAgents = [
   { id: 'search' as AgentId, label: 'Search', icon: Search },
 ]
 
+const workspaceEmptyStates: Record<
+  AgentId,
+  { title: string; description: string }
+> = {
+  auto: {
+    title: 'How can I help?',
+    description: 'Describe any task and Auto Agent will choose the right specialist.',
+  },
+  chat: {
+    title: 'What are you thinking about?',
+    description: 'Ask questions, explore ideas, and continue any conversation.',
+  },
+  coding: {
+    title: 'What should we build?',
+    description: 'Write, review, debug, or explain code and generate project files.',
+  },
+  search: {
+    title: 'What should we research?',
+    description: 'Search the web and get concise answers with source links and images.',
+  },
+  pdf: {
+    title: 'What should we do with your PDF?',
+    description: 'Analyze, summarize, extract, and create document-ready content.',
+  },
+  ppt: {
+    title: 'What presentation should we create?',
+    description: 'Turn an outline or idea into a structured, presentation-ready draft.',
+  },
+}
 
 
 const navItems = [
@@ -698,6 +752,8 @@ function Workspace({
 }) {
   const [selectedAgent, setSelectedAgent] = useState<AgentId>('auto')
   const [draft, setDraft] = useState('')
+  const [pendingPdf, setPendingPdf] = useState<File | null>(null)
+  const [pdfByConversation, setPdfByConversation] = useState<Record<string, AttachedPdf>>({})
   const [sidebarOpen, setSidebarOpen] = useState(false)
   const [previewOpen, setPreviewOpen] = useState(false)
   const [panelMode, setPanelMode] = useState<'code' | 'preview'>('code')
@@ -715,6 +771,8 @@ function Workspace({
   const [conversationId, setConversationId] = useState<string | null>(() =>
     crypto.randomUUID(),
   )
+  const pdfConversationKey = conversationId ?? 'earlier'
+  const attachedPdf = pdfByConversation[pdfConversationKey]
   const codingActive = selectedAgent === 'coding'
   const selectedFile = codingFiles.find((file) => file.name === activeFile)
   const previewDocument = previewOpen && panelMode === 'preview' ? buildPreview(codingFiles) : null
@@ -825,6 +883,7 @@ function Workspace({
 
   function resetConversation() {
     setMessages([])
+    setPendingPdf(null)
     setCodingFiles([])
     setActiveFile('')
     setPreviewOpen(false)
@@ -909,8 +968,13 @@ function Workspace({
     const text = draft.trim()
     if (!text || isSending || historyLoading) return
 
-    if (selectedAgent === 'pdf' || selectedAgent === 'ppt') {
-      setError(`${selectedAgent.toUpperCase()} agent is not connected yet.`)
+    if (selectedAgent === 'ppt') {
+      setError('PPT agent is not connected yet.')
+      return
+    }
+
+    if (selectedAgent === 'pdf' && !pendingPdf && !attachedPdf) {
+      setError('Attach a PDF before asking a question.')
       return
     }
 
@@ -930,6 +994,41 @@ function Workspace({
       if (!currentUser) throw new Error('Please sign in again.')
 
       const token = await currentUser.getIdToken()
+
+      if (selectedAgent === 'pdf') {
+        let document = attachedPdf
+        if (pendingPdf) {
+          const form = new FormData()
+          form.append('file', pendingPdf)
+          const indexed = await postPdf<IndexedPdf>('/documents/index', token, form)
+          document = { id: indexed.document_id, name: pendingPdf.name }
+          const savedPdf = document
+          setPdfByConversation((current) => ({
+            ...current,
+            [pdfConversationKey]: savedPdf,
+          }))
+          setPendingPdf(null)
+        }
+
+        if (!document) throw new Error('Attach a PDF before asking a question.')
+
+        const result = await postPdf<PdfAnswer>(
+          `/documents/${encodeURIComponent(document.id)}/ask`,
+          token,
+          JSON.stringify({ question: text }),
+        )
+        setMessages((current) => [
+          ...current,
+          {
+            id: crypto.randomUUID(),
+            role: 'assistant',
+            content: result.answer,
+            pdfSources: result.sources,
+          },
+        ])
+        return
+      }
+
       const route = selectedAgent === 'coding' ? '/coding'
         : selectedAgent === 'search' ? '/search' : '/chat'
       const targetId = conversationId ?? (route === '/chat' ? null : crypto.randomUUID())
@@ -1183,12 +1282,10 @@ function Workspace({
                         {codingActive ? <Code2 className="size-6" /> : <Sparkles className="size-6" />}
                       </span>
                       <h1 className="mt-4 text-2xl font-semibold tracking-tight sm:text-3xl">
-                        {codingActive ? 'What should we build?' : 'How can I help?'}
+                        {workspaceEmptyStates[selectedAgent].title}
                       </h1>
                       <p className="mt-2 text-sm text-zinc-500">
-                        {codingActive
-                          ? 'Describe an app, component, or bug to start coding.'
-                          : 'Choose an agent or let Auto Agent decide.'}
+                        {workspaceEmptyStates[selectedAgent].description}
                       </p>
                     </div>
                   </div>
@@ -1247,6 +1344,19 @@ function Workspace({
                                 </li>
                               ))}
                             </ul>
+                          )}
+                          {!!message.pdfSources?.length && (
+                            <details className="mt-2 rounded-lg border border-white/10 px-3 py-2 text-sm text-zinc-300">
+                              <summary className="cursor-pointer text-blue-300">View sources</summary>
+                              <ol className="mt-3 space-y-3">
+                                {message.pdfSources.map((source, index) => (
+                                  <li key={`${source.page_number}-${index}`}>
+                                    <strong>Page {source.page_number}</strong>
+                                    <p className="mt-1 whitespace-pre-wrap break-words">{source.text}</p>
+                                  </li>
+                                ))}
+                              </ol>
+                            </details>
                           )}
                           {!!message.files?.length && (
                             <Button
@@ -1318,6 +1428,16 @@ function Workspace({
                   })}
                 </div>
 
+                {selectedAgent === 'pdf' && (
+                  <p className="mb-2 min-w-0 truncate text-sm text-zinc-300" role="status">
+                    {pendingPdf
+                      ? `Ready to upload: ${pendingPdf.name}`
+                      : attachedPdf
+                        ? `Active PDF: ${attachedPdf.name}`
+                        : 'Attach a PDF to ask questions about it.'}
+                  </p>
+                )}
+
                 <form
                   className="flex items-end gap-2 rounded-2xl border border-white/12 bg-[#0d1118] p-2 shadow-2xl shadow-black/20 focus-within:border-blue-400/50"
                   onSubmit={sendMessage}
@@ -1325,13 +1445,35 @@ function Workspace({
                   <textarea
                     className="max-h-32 min-h-11 min-w-0 flex-1 resize-none overflow-hidden bg-transparent px-3 py-3 text-sm text-zinc-100 outline-none placeholder:text-zinc-600"
                     rows={1}
-                    placeholder="Ask anything..."
+                    placeholder={selectedAgent === 'pdf' ? 'Ask a question about your PDF...' : 'Ask anything...'}
                     value={draft}
                     onChange={(event) => setDraft(event.target.value)}
                   />
-                  <Button variant="ghost" size="icon" type="button" aria-label="Attach file">
-                    <Paperclip className="size-5" />
-                  </Button>
+                  {selectedAgent === 'pdf' && (
+                    <label className="relative grid size-9 shrink-0 place-items-center rounded-md text-zinc-400 hover:bg-white/5 focus-within:ring-2 focus-within:ring-blue-400">
+                      <Paperclip className="size-5" aria-hidden="true" />
+                      <input
+                        className="absolute inset-0 h-full w-full cursor-pointer opacity-0 disabled:cursor-not-allowed"
+                        type="file"
+                        accept=".pdf,application/pdf"
+                        aria-label="Attach a PDF"
+                        disabled={isSending || historyLoading}
+                        onChange={(event) => {
+                          const file = event.currentTarget.files?.[0]
+                          event.currentTarget.value = ''
+                          if (!file) return
+
+                          if (!file.name.toLowerCase().endsWith('.pdf') || file.size > 10 * 1024 * 1024) {
+                            setError('Choose a PDF file of 10 MB or smaller.')
+                            return
+                          }
+
+                          setPendingPdf(file)
+                          setError('')
+                        }}
+                      />
+                    </label>
+                  )}
                   <Button variant="ghost" size="icon" type="button" aria-label="Use microphone">
                     <Mic className="size-5" />
                   </Button>
