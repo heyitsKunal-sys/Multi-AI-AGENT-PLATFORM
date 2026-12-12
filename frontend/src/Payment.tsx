@@ -298,7 +298,7 @@ export default function PaymentPage({
               <CardDescription className="text-zinc-400">{plan.description}</CardDescription>
               <p className="pt-5 text-4xl font-semibold tracking-tight text-white">
                 {plan.price}
-                <span className="text-sm font-normal text-zinc-500"> / month</span>
+                {/* <span className="text-sm font-normal text-zinc-500"> / month</span> */}
               </p>
             </CardHeader>
             <CardContent>
