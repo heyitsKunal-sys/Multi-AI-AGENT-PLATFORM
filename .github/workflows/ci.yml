@@ -1,0 +1,76 @@
+name: CI
+
+on:
+  workflow_call:
+  push:
+    branches:
+      - main
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  frontend:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run build
+
+  python:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            backend/requirements.txt
+            document_service/requirements.txt
+      - run: python -m pip install --upgrade pip
+      - run: python -m pip install -r backend/requirements.txt
+      - run: python -m pip install -r document_service/requirements.txt
+      - run: python -m unittest discover -s backend/tests -v
+
+  compose:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          cat > backend/.env <<'EOF'
+          GROQ_API_KEY=ci-placeholder
+          GROQ_MODEL=ci-placeholder
+          MONGODB_URI=mongodb://127.0.0.1:27017
+          MONGODB_DB=benchwork_ci
+          DOCUMENT_SERVICE_URL=http://document-service:8001
+          GOOGLE_APPLICATION_CREDENTIALS=/run/benchwork/firebase-admin.json
+          TAVILY_API_KEY=ci-placeholder
+          REDIS_URL=redis://redis:6379/0
+          EOF
+          touch ci-firebase-admin.json
+          BENCHWORK_FIREBASE_KEY_FILE="$PWD/ci-firebase-admin.json" \
+            docker compose config --quiet
+          BENCHWORK_RELEASE=v0.1.0 \
+          BENCHWORK_DOMAIN=example.test \
+          VITE_FIREBASE_API_KEY=ci-placeholder \
+          VITE_FIREBASE_AUTH_DOMAIN=example.test \
+          VITE_FIREBASE_PROJECT_ID=ci-placeholder \
+          VITE_FIREBASE_APP_ID=ci-placeholder \
+          VITE_RAZORPAY_KEY_ID=rzp_test_placeholder \
+          BENCHWORK_FIREBASE_KEY_FILE="$PWD/ci-firebase-admin.json" \
+            docker compose \
+              -f compose.yaml \
+              -f compose.release.yaml \
+              -f compose.prod.yaml \
+              config --quiet

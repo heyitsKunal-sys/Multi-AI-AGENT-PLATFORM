@@ -1,0 +1,23 @@
+services:
+  backend:
+    ports: !reset []
+
+  frontend:
+    build:
+      context: ./frontend
+      args:
+        PUBLIC_CONFIG: >-
+          {"VITE_FIREBASE_API_KEY":"${VITE_FIREBASE_API_KEY:?Set VITE_FIREBASE_API_KEY}",
+          "VITE_FIREBASE_AUTH_DOMAIN":"${VITE_FIREBASE_AUTH_DOMAIN:?Set VITE_FIREBASE_AUTH_DOMAIN}",
+          "VITE_FIREBASE_PROJECT_ID":"${VITE_FIREBASE_PROJECT_ID:?Set VITE_FIREBASE_PROJECT_ID}",
+          "VITE_FIREBASE_APP_ID":"${VITE_FIREBASE_APP_ID:?Set VITE_FIREBASE_APP_ID}",
+          "VITE_RAZORPAY_KEY_ID":"${VITE_RAZORPAY_KEY_ID:?Set VITE_RAZORPAY_KEY_ID}"}
+    environment:
+      BENCHWORK_DOMAIN: ${BENCHWORK_DOMAIN:?Set BENCHWORK_DOMAIN}
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    depends_on:
+      backend:
+        condition: service_healthy
