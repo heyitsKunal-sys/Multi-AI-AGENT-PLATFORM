@@ -12,6 +12,7 @@ import {
 } from '@/components/ui/card'
 import { plans } from './plans'
 import type { PlanId } from './plans'
+import { apiUrl } from './api'
 
 type BillingAccount = {
   plan_id: PlanId
@@ -81,7 +82,7 @@ async function billingRequest<T>(
   body?: unknown,
 ): Promise<T> {
   const token = await user.getIdToken()
-  const response = await fetch(path, {
+  const response = await fetch(apiUrl(path), {
     method: body === undefined ? 'GET' : 'POST',
     headers: {
       Authorization: `Bearer ${token}`,

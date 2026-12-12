@@ -21,6 +21,7 @@ logger = logging.getLogger(__name__)
 DOCUMENT_SERVICE_URL = os.getenv(
     "DOCUMENT_SERVICE_URL", "http://127.0.0.1:8001"
 ).rstrip("/")
+DOCUMENT_SERVICE_API_KEY = os.getenv("DOCUMENT_SERVICE_API_KEY")
 MAX_PDF_BYTES = 10 * 1024 * 1024
 SOURCE_EXCERPT_LENGTH = 300
 ANSWER_INSTRUCTIONS = (
@@ -69,30 +70,53 @@ def pdf_upload(file: UploadFile) -> dict[str, tuple[str, bytes, str]]:
 
 
 def verify_document_service() -> None:
+    if not DOCUMENT_SERVICE_API_KEY:
+        raise HTTPException(
+            status_code=503,
+            detail="Document Service authentication is not configured.",
+        )
+
     try:
-        response = httpx.get(f"{DOCUMENT_SERVICE_URL}/openapi.json", timeout=3.0)
+        response = httpx.get(
+            f"{DOCUMENT_SERVICE_URL}/health",
+            headers={"X-BenchWork-Document-Key": DOCUMENT_SERVICE_API_KEY},
+            timeout=3.0,
+        )
         response.raise_for_status()
-        metadata = response.json()
-        title = metadata.get("info", {}).get("title")
+        status = response.json()
     except (httpx.HTTPError, ValueError, AttributeError) as exc:
         raise HTTPException(
             status_code=503,
             detail="Document Service could not be verified. Check that it is running.",
         ) from exc
 
-    if title != "BenchWork Document Service":
+    if not isinstance(status, dict) or status.get("status") != "ok":
         raise HTTPException(
             status_code=503,
-            detail="The configured document URL points to a different app. Check DOCUMENT_SERVICE_URL.",
+            detail="Document Service is not ready.",
         )
 
 
 def call_document_service(
     endpoint: str, *, expected_status: int = 200, **request_options
 ) -> bytes:
+    if not DOCUMENT_SERVICE_API_KEY:
+        raise HTTPException(
+            status_code=503,
+            detail="Document Service authentication is not configured.",
+        )
+
+    headers = {
+        "X-BenchWork-Document-Key": DOCUMENT_SERVICE_API_KEY,
+        **request_options.pop("headers", {}),
+    }
+
     try:
         response = httpx.post(
-            f"{DOCUMENT_SERVICE_URL}/documents/{endpoint}", timeout=60.0, **request_options
+            f"{DOCUMENT_SERVICE_URL}/documents/{endpoint}",
+            timeout=60.0,
+            headers=headers,
+            **request_options,
         )
     except httpx.TimeoutException as exc:
         raise HTTPException(status_code=504, detail="Document Service timed out.") from exc
@@ -206,7 +230,12 @@ def ask_document(
 def index_document(file: Annotated[UploadFile, File()], user: CurrentUser) -> IndexedDocument:
     upload = pdf_upload(file)
     verify_document_service()
-    data = call_document_service("index", expected_status=201, files=upload)
+    data = call_document_service(
+        "index",
+        expected_status=201,
+        files=upload,
+        data={"user_id": user["uid"]},
+    )
     try:
         indexed = IndexedDocument.model_validate_json(data)
     except ValidationError as exc:
@@ -250,7 +279,10 @@ def ask_saved_document(
     if document is None:
         raise HTTPException(status_code=404, detail="Document not found.")
 
-    data = call_document_service(f"{document_id}/retrieve", json={"question": question})
+    data = call_document_service(
+        f"{document_id}/retrieve",
+        json={"question": question, "user_id": user["uid"]},
+    )
     answer = generate_pdf_answer(data, question)
 
     if conversation_id is not None:

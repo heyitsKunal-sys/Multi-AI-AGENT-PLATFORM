@@ -18,6 +18,7 @@ services:
       - ./backend/.env
     environment:
       DOCUMENT_SERVICE_URL: http://document-service:8001
+      DOCUMENT_SERVICE_API_KEY: ${BENCHWORK_DOCUMENT_SERVICE_KEY:-local-dev-only}
       REDIS_URL: redis://redis:6379/0
       GOOGLE_APPLICATION_CREDENTIALS: /run/benchwork/firebase-admin.json
     volumes:
@@ -58,6 +59,11 @@ services:
       - type: bind
         source: ./document_service/.chroma
         target: /app/document_service/.chroma
+    env_file:
+      - ./backend/.env
+    environment:
+      DOCUMENT_STORAGE: chroma
+      DOCUMENT_SERVICE_API_KEY: ${BENCHWORK_DOCUMENT_SERVICE_KEY:-local-dev-only}
     healthcheck:
       test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8001/health', timeout=3).close()"]
       interval: 10s
