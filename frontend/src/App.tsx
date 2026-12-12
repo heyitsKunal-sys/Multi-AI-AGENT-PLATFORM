@@ -48,6 +48,7 @@ import {
   CardTitle,
 } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
+import { apiUrl } from './api'
 import { auth } from './firebase'
 import PaymentPage from './Payment'
 import { isPlanId, plans } from './plans'
@@ -95,7 +96,7 @@ type IndexedPdf = { document_id: string; page_count: number }
 type AttachedPdf = { id: string; name: string }
 
 async function postPdf<T>(path: string, token: string, body: FormData | string): Promise<T> {
-  const response = await fetch(path, {
+  const response = await fetch(apiUrl(path), {
     method: 'POST',
     headers: {
       Authorization: `Bearer ${token}`,
@@ -120,7 +121,7 @@ async function generatePresentation(
   topic: string, slideCount: number, token: string, conversationId: string,
 ) {
   const params = new URLSearchParams({ conversation_id: conversationId })
-  const response = await fetch(`/ppt/generate?${params}`, {
+  const response = await fetch(apiUrl(`/ppt/generate?${params}`), {
     method: 'POST',
     headers: {
       Authorization: `Bearer ${token}`,
@@ -159,7 +160,7 @@ function downloadPresentation(presentation: Blob) {
 type Specialist = Exclude<AgentId, 'auto'>
 
 async function chooseSpecialist(message: string, hasPdf: boolean, token: string): Promise<Specialist> {
-  const response = await fetch('/auto/route', {
+  const response = await fetch(apiUrl('/auto/route'), {
     method: 'POST',
     headers: {
       Authorization: `Bearer ${token}`,
@@ -836,7 +837,7 @@ async function fetchChatHistory(
 
   function request(token: string) {
     assertActiveSession()
-    return fetch(path, {
+    return fetch(apiUrl(path), {
       headers: { Authorization: `Bearer ${token}` },
       signal,
     })
@@ -918,7 +919,7 @@ function Workspace({
     async function loadBilling() {
       try {
         const token = await user.getIdToken()
-        const response = await fetch('/billing/status', {
+        const response = await fetch(apiUrl('/billing/status'), {
           headers: { Authorization: `Bearer ${token}` },
           signal: controller.signal,
         })
@@ -1069,7 +1070,7 @@ function Workspace({
 
       const token = await currentUser.getIdToken()
       const id = conversation.id ?? 'earlier'
-      const response = await fetch(`/chat/conversations/${id}/pin`, {
+      const response = await fetch(apiUrl(`/chat/conversations/${id}/pin`), {
         method: 'PATCH',
         headers: { Authorization: `Bearer ${token}` },
       })
@@ -1107,7 +1108,7 @@ function Workspace({
 
       const token = await currentUser.getIdToken()
       const id = conversation.id ?? 'earlier'
-      const response = await fetch(`/chat/conversations/${id}`, {
+      const response = await fetch(apiUrl(`/chat/conversations/${id}`), {
         method: 'DELETE',
         headers: { Authorization: `Bearer ${token}` },
       })
@@ -1262,7 +1263,7 @@ function Workspace({
         agent === 'search'
           ? { query: text, include_images: true }
           : { message: text }
-      const response = await fetch(endpoint, {
+      const response = await fetch(apiUrl(endpoint), {
         method: 'POST',
         headers: {
           Authorization: `Bearer ${token}`,

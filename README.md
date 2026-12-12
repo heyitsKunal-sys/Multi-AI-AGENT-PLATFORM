@@ -104,89 +104,98 @@ same checks and then publishes versioned and commit-SHA-tagged API and
 Document Service images to GHCR. The frontend continues to run locally with
 `npm run dev`.
 
-## Deploy on one AWS EC2 instance
+## Deploy on Render with ₹0 infrastructure cost
 
-Use an Ubuntu EC2 instance with Docker Engine and Docker Compose. Reserve an
-Elastic IP, create DNS A/AAAA records for the hostname, and allow inbound TCP
-ports 22, 80, and 443. Configure the Firebase authorized domain and Razorpay
-Test Mode webhook URL after the hostname is available.
+The repository includes `render.yaml` for a free static site, a free FastAPI
+web service, a free Document Service web service, and a free Render Key Value
+instance. The frontend and API use separate origins. The frontend's
+`VITE_API_BASE_URL` is required for production builds, and FastAPI permits only
+the configured `FRONTEND_ORIGIN`.
 
-On the instance:
+The free Render plan provides 512 MB RAM and 0.1 CPU per web service, 750
+shared instance hours per workspace per month, and 15-minute idle spin-down.
+The filesystem is ephemeral, so PDF data is not stored in ChromaDB on Render.
+The free Key Value instance is optional and in-memory; Search continues to
+work when Redis is unavailable.
+
+### Create the services
+
+In the Render Dashboard:
+
+1. Open **Blueprints**, select **New Blueprint**, and connect this repository.
+2. Select the `main` branch and use `render.yaml`.
+3. Keep every compute plan set to **Free**. Do not upgrade a service.
+4. Enter the required secret values when Render prompts for them.
+
+The expected public URLs are:
+
+- Frontend: `https://benchwork-web.onrender.com`
+- API: `https://benchwork-api.onrender.com`
+- Document Service: `https://benchwork-docs.onrender.com`
+
+The Document Service URL is server-only. It is not included in the frontend
+build and all document routes require `X-BenchWork-Document-Key`.
+
+### Environment variables and secret files
+
+Set these names in the Render Dashboard. Never paste values into repository
+files or chat:
+
+| Service | Variable name |
+| --- | --- |
+| Static site | `VITE_API_BASE_URL`, `VITE_FIREBASE_API_KEY`, `VITE_FIREBASE_AUTH_DOMAIN`, `VITE_FIREBASE_PROJECT_ID`, `VITE_FIREBASE_APP_ID`, `VITE_RAZORPAY_KEY_ID` |
+| API | `MONGODB_URI`, `GROQ_API_KEY`, `TAVILY_API_KEY`, `DOCUMENT_SERVICE_API_KEY`, `RAZORPAY_KEY_ID`, `RAZORPAY_KEY_SECRET`, `RAZORPAY_WEBHOOK_SECRET` |
+| Document Service | `MONGODB_URI`, `DOCUMENT_SERVICE_API_KEY` |
+
+The Blueprint also sets `MONGODB_DB`, `GROQ_MODEL`, `DOCUMENT_STORAGE`,
+`DOCUMENT_SERVICE_URL`, `FRONTEND_ORIGIN`, `REDIS_HOST`, `REDIS_PORT`, and
+`GOOGLE_APPLICATION_CREDENTIALS`.
+
+For Firebase Admin credentials, open the API service's **Settings > Secret
+Files**, upload the service-account JSON, and mount it at
+`/etc/secrets/firebase-admin.json`. Keep the file outside the repository.
+
+### Atlas PDF persistence
+
+The existing Atlas database is used for durable PDF data. The Document
+Service stores document IDs, owners, page references, text chunks, and
+384-dimensional embeddings in `document_chunks`. It creates the
+`document_chunks_vector` Atlas Vector Search index with `document_id` and
+`user_id` filters.
+
+The current Atlas cluster supports Vector Search and the `document_chunks`
+collection has no index yet. The initial deployment starts with an empty
+document store; local `.chroma` data and uploaded PDFs are not migrated.
+
+After a deploy or restart, saved PDF retrieval continues to work because
+chunks and embeddings are in Atlas. The backend verifies the document owner
+before requesting retrieval from the Document Service.
+
+### Firebase and Razorpay configuration
+
+Add `https://benchwork-web.onrender.com` to **Firebase Console > Authentication
+> Settings > Authorized domains**.
+
+In Razorpay Test Mode, configure:
+
+- Webhook URL: `https://benchwork-api.onrender.com/billing/webhook`
+- Event: `payment.captured`
+- Secret: the value stored as `RAZORPAY_WEBHOOK_SECRET`
+
+The backend accepts only `rzp_test_` keys and uses the same payment ID and
+event ID to prevent duplicate credit grants on retries.
+
+### Verify the deployment
 
 ```bash
-sudo apt-get update
-sudo apt-get install -y docker.io docker-compose-v2
-sudo systemctl enable --now docker
-sudo usermod -aG docker "$USER"
+curl -fsS https://benchwork-api.onrender.com/health
+curl -fsS https://benchwork-api.onrender.com/ready
+curl -fsS https://benchwork-web.onrender.com/payment
 ```
 
-Reconnect after adding the Docker group. Clone the repository and create
-the server-only environment files:
+The static-site rewrite serves `index.html` for `/payment` and other client
+routes. API requests use the separate API origin, so an API failure cannot
+silently receive the frontend's HTML.
 
-```bash
-cd ~
-git clone https://github.com/heyitsKunal-sys/Multi-AI-AGENT-PLATFORM.git
-cd Multi-AI-AGENT-PLATFORM
-cp backend/.env.example backend/.env
-cp frontend/.env.example frontend/.env
-```
-
-Fill `backend/.env` with MongoDB Atlas, Firebase, Groq, Tavily, Redis, and
-Razorpay Test Mode values. Fill `frontend/.env` with Firebase public values
-and the Razorpay public Test key ID. Store the Firebase service-account JSON
-outside the repository and set `BENCHWORK_FIREBASE_KEY_FILE` to its absolute
-path.
-
-Deploy a release:
-
-```bash
-export BENCHWORK_RELEASE=v0.1.0
-export BENCHWORK_DOMAIN=benchwork.example.com
-export BENCHWORK_FIREBASE_KEY_FILE=/absolute/path/firebase-admin.json
-export VITE_FIREBASE_API_KEY=...
-export VITE_FIREBASE_AUTH_DOMAIN=...
-export VITE_FIREBASE_PROJECT_ID=...
-export VITE_FIREBASE_APP_ID=...
-export VITE_RAZORPAY_KEY_ID=rzp_test_...
-
-docker compose \
-  -f compose.yaml \
-  -f compose.release.yaml \
-  -f compose.prod.yaml \
-  config --quiet
-
-docker compose \
-  -f compose.yaml \
-  -f compose.release.yaml \
-  -f compose.prod.yaml \
-  pull
-
-docker compose \
-  -f compose.yaml \
-  -f compose.release.yaml \
-  -f compose.prod.yaml \
-  up -d
-```
-
-The frontend is built from the release checkout and served by Caddy over
-HTTPS. Caddy proxies `/auth`, `/chat`, `/coding`, `/search`, `/documents`,
-`/ppt`, `/auto`, and `/billing` to FastAPI; all other routes use the React
-SPA fallback. Document Service and Redis remain private. ChromaDB stays at
-`document_service/.chroma` on the EC2 disk.
-
-Check the deployment:
-
-```bash
-curl -fsS https://benchwork.example.com/health
-curl -fsS https://benchwork.example.com/ready
-docker compose \
-  -f compose.yaml \
-  -f compose.release.yaml \
-  -f compose.prod.yaml \
-  ps
-```
-
-For Razorpay Test Mode, configure the public webhook URL
-`https://benchwork.example.com/billing/webhook` with the `payment.captured`
-event. Add the public hostname to Firebase Authentication authorized domains.
-Do not enable live payments.
+Free Render services may take about one minute to spin up after inactivity.
+The Document Service may also cold-start on the first PDF request.
