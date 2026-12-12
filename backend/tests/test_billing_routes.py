@@ -18,8 +18,6 @@ os.environ.setdefault("MONGODB_DB", "test")
 os.environ.setdefault("RAZORPAY_KEY_ID", "rzp_test_placeholder")
 os.environ.setdefault("RAZORPAY_KEY_SECRET", "test-secret")
 os.environ.setdefault("RAZORPAY_WEBHOOK_SECRET", "test-webhook-secret")
-os.environ.setdefault("RAZORPAY_PRO_PLAN_ID", "plan_test_pro")
-os.environ.setdefault("RAZORPAY_BUSINESS_PLAN_ID", "plan_test_business")
 
 with patch("firebase_admin.initialize_app", return_value=object()):
     import billing_routes
@@ -51,7 +49,7 @@ class StatefulAccounts:
 
 class BillingTests(TestCase):
     def test_subscription_amount_and_credits_are_server_authoritative(self):
-        def create_subscription(payload):
+        def create_order(payload):
             _ = payload
             return {
                 "id": "sub_test",
@@ -62,12 +60,14 @@ class BillingTests(TestCase):
             plan=SimpleNamespace(
                 fetch=lambda plan_id: {
                     "id": plan_id,
-                    "amount": 49900,
-                    "currency": "INR",
+                    "item": {
+                        "amount": 49900,
+                        "currency": "INR",
+                    },
                 }
             ),
-            subscription=SimpleNamespace(
-                create=create_subscription,
+            order=SimpleNamespace(
+                create=create_order,
             ),
         )
 
@@ -85,9 +85,9 @@ class BillingTests(TestCase):
                 "get_razorpay_client",
                 return_value=client,
             ),
-            patch.object(billing_routes.subscriptions, "insert_one") as insert,
+            patch.object(billing_routes.orders, "insert_one") as insert,
         ):
-            checkout = billing_routes.create_subscription(
+            checkout =             billing_routes.create_order(
                 billing_routes.PlanRequest(plan_id="pro"),
                 {"uid": "user-1"},
             )
@@ -99,40 +99,55 @@ class BillingTests(TestCase):
         self.assertEqual(insert.call_args.args[0]["user_id"], "user-1")
 
     def test_invalid_checkout_signature_does_not_verify_or_grant(self):
+        client = SimpleNamespace(
+            utility=SimpleNamespace(
+                verify_signature=lambda *args: (
+                    args,
+                    (_ for _ in ()).throw(
+                        billing_routes.SignatureVerificationError(
+                            "invalid signature"
+                        )
+                    ),
+                )
+            )
+        )
         with (
             patch.object(
                 billing_routes,
-                "get_subscription_mapping",
+                "get_order_mapping",
                 return_value={
                     "plan_id": "pro",
                     "user_id": "user-1",
                 },
             ),
-            patch.object(billing_routes, "get_razorpay_client") as get_client,
+            patch.object(
+                billing_routes,
+                "get_razorpay_client",
+                return_value=client,
+            ),
             patch.object(billing_routes, "grant_verified_payment") as grant,
         ):
             with self.assertRaises(HTTPException) as raised:
-                billing_routes.verify_subscription_payment(
+                billing_routes.verify_order_payment(
                     billing_routes.PaymentVerification(
                         razorpay_payment_id="pay_test",
-                        razorpay_subscription_id="sub_test",
+                        razorpay_order_id="order_test",
                         razorpay_signature="invalid",
                     ),
                     {"uid": "user-1"},
                 )
 
         self.assertEqual(raised.exception.status_code, 400)
-        get_client.assert_not_called()
         grant.assert_not_called()
 
     def test_subscription_mapping_is_scoped_to_user(self):
         with patch.object(
-            billing_routes.subscriptions,
+            billing_routes.orders,
             "find_one",
             return_value=None,
         ):
             with self.assertRaises(HTTPException) as raised:
-                billing_routes.get_subscription_mapping("sub_test", "user-2")
+                billing_routes.get_order_mapping("order_test", "user-2")
 
         self.assertEqual(raised.exception.status_code, 404)
 
@@ -194,14 +209,14 @@ class BillingTests(TestCase):
             first = billing_routes.grant_verified_payment(
                 "user-1",
                 billing_routes.PLAN_CATALOG["pro"],
-                "sub_test",
+                "order_test",
                 "pay_test",
                 "checkout:pay_test",
             )
             second = billing_routes.grant_verified_payment(
                 "user-1",
                 billing_routes.PLAN_CATALOG["pro"],
-                "sub_test",
+                "order_test",
                 "pay_test",
                 "checkout:pay_test",
             )

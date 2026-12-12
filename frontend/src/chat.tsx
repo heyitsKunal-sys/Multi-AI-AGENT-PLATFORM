@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
 
+import { apiUrl } from './api';
 import { auth } from './firebase';
 
 type ChatResponse = {
@@ -48,7 +49,7 @@ async function chatFetch(
   const headers = new Headers(options.headers);
   headers.set('Authorization', `Bearer ${token}`);
 
-  return fetch(path, { ...options, headers });
+  return fetch(apiUrl(path), { ...options, headers });
 }
 
 export default function Chat() {

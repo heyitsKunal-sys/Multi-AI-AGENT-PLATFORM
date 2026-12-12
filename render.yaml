@@ -1,0 +1,104 @@
+services:
+  - type: web
+    name: benchwork-web
+    runtime: static
+    branch: main
+    buildCommand: cd frontend && npm ci && npm run build
+    staticPublishPath: frontend/dist
+    envVars:
+      - key: VITE_API_BASE_URL
+        value: https://benchwork-api.onrender.com
+      - key: VITE_FIREBASE_API_KEY
+        sync: false
+      - key: VITE_FIREBASE_AUTH_DOMAIN
+        sync: false
+      - key: VITE_FIREBASE_PROJECT_ID
+        sync: false
+      - key: VITE_FIREBASE_APP_ID
+        sync: false
+      - key: VITE_RAZORPAY_KEY_ID
+        sync: false
+    routes:
+      - type: rewrite
+        source: /*
+        destination: /index.html
+
+  - type: web
+    name: benchwork-api
+    runtime: python
+    branch: main
+    rootDir: backend
+    plan: free
+    region: oregon
+    buildCommand: python -m pip install --upgrade pip && python -m pip install -r requirements.txt
+    startCommand: python -m uvicorn main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /health
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.0
+      - key: GROQ_MODEL
+        value: openai/gpt-oss-120b
+      - key: MONGODB_DB
+        value: Multi-AI-Agent
+      - key: DOCUMENT_SERVICE_URL
+        value: https://benchwork-docs.onrender.com
+      - key: FRONTEND_ORIGIN
+        value: https://benchwork-web.onrender.com
+      - key: GOOGLE_APPLICATION_CREDENTIALS
+        value: /etc/secrets/firebase-admin.json
+      - key: REDIS_HOST
+        fromService:
+          type: keyvalue
+          name: benchwork-cache
+          property: host
+      - key: REDIS_PORT
+        fromService:
+          type: keyvalue
+          name: benchwork-cache
+          property: port
+      - key: RAZORPAY_KEY_ID
+        sync: false
+      - fromGroup: benchwork-secrets
+
+  - type: web
+    name: benchwork-docs
+    runtime: python
+    branch: main
+    rootDir: document_service
+    plan: free
+    region: oregon
+    buildCommand: python -m pip install --upgrade pip && python -m pip install -r requirements.txt
+    startCommand: python -m uvicorn main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /health
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.0
+      - key: DOCUMENT_STORAGE
+        value: atlas
+      - key: MONGODB_DB
+        value: Multi-AI-Agent
+      - fromGroup: benchwork-secrets
+
+  - type: keyvalue
+    name: benchwork-cache
+    plan: free
+    region: oregon
+    ipAllowList: []
+    maxmemoryPolicy: allkeys-lru
+    persistenceMode: "off"
+
+envVarGroups:
+  - name: benchwork-secrets
+    envVars:
+      - key: MONGODB_URI
+        sync: false
+      - key: DOCUMENT_SERVICE_API_KEY
+        sync: false
+      - key: GROQ_API_KEY
+        sync: false
+      - key: TAVILY_API_KEY
+        sync: false
+      - key: RAZORPAY_KEY_SECRET
+        sync: false
+      - key: RAZORPAY_WEBHOOK_SECRET
+        sync: false

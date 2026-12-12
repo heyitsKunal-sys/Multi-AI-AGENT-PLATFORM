@@ -7,7 +7,12 @@ from datetime import datetime, timezone
 from typing import Annotated
 
 import razorpay
-from razorpay.errors import BadRequestError, GatewayError, ServerError
+from razorpay.errors import (
+    BadRequestError,
+    GatewayError,
+    ServerError,
+    SignatureVerificationError,
+)
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pymongo import ReturnDocument
 from pymongo.errors import PyMongoError
@@ -18,14 +23,11 @@ from db import database
 
 router = APIRouter(prefix="/billing", tags=["Billing"])
 accounts = database["billing_accounts"]
-subscriptions = database["billing_subscriptions"]
+orders = database["billing_orders"]
 events = database["billing_events"]
 
 PLAN_ORDER = {"free": 0, "pro": 1, "business": 2}
-SUBSCRIPTION_EVENTS = {
-    "subscription.authenticated",
-    "subscription.charged",
-}
+PAYMENT_EVENTS = {"payment.captured"}
 
 
 @dataclass(frozen=True)
@@ -35,18 +37,16 @@ class Plan:
     amount: int
     currency: str
     credits: int
-    razorpay_plan_id: str | None
 
 
 PLAN_CATALOG = {
-    "free": Plan("free", "Free", 0, "INR", 1000, None),
+    "free": Plan("free", "Free", 0, "INR", 1000),
     "pro": Plan(
         "pro",
         "Pro",
         49900,
         "INR",
         20000,
-        os.getenv("RAZORPAY_PRO_PLAN_ID"),
     ),
     "business": Plan(
         "business",
@@ -54,7 +54,6 @@ PLAN_CATALOG = {
         199900,
         "INR",
         100000,
-        os.getenv("RAZORPAY_BUSINESS_PLAN_ID"),
     ),
 }
 
@@ -65,7 +64,7 @@ class PlanRequest(BaseModel):
 
 class PaymentVerification(BaseModel):
     razorpay_payment_id: str
-    razorpay_subscription_id: str
+    razorpay_order_id: str
     razorpay_signature: str
 
 
@@ -74,9 +73,8 @@ class BillingAccount(BaseModel):
     credits: int
 
 
-class SubscriptionCheckout(BaseModel):
-    key_id: str
-    subscription_id: str
+class OrderCheckout(BaseModel):
+    order_id: str
     plan_id: str
     amount: int
     currency: str
@@ -144,12 +142,12 @@ def account_response(account: dict) -> BillingAccount:
 
 def verify_provider_payment(
     client: razorpay.Client,
-    subscription_id: str,
+    order_id: str,
     payment_id: str,
     plan: Plan,
 ) -> None:
     try:
-        subscription = client.subscription.fetch(subscription_id)
+        order = client.order.fetch(order_id)
         payment = client.payment.fetch(payment_id)
     except (BadRequestError, GatewayError, ServerError) as exc:
         raise HTTPException(
@@ -157,12 +155,11 @@ def verify_provider_payment(
             detail="Could not verify the payment with the provider.",
         ) from exc
 
-    subscription_plan_id = subscription.get("plan_id")
-    payment_subscription_id = payment.get("subscription_id")
+    payment_order_id = payment.get("order_id")
     if (
-        subscription_plan_id != plan.razorpay_plan_id
-        or payment_subscription_id not in {None, subscription_id}
-        or subscription.get("status") not in {"authenticated", "active"}
+        order.get("amount") != plan.amount
+        or order.get("currency") != plan.currency
+        or payment_order_id != order_id
         or payment.get("status") != "captured"
         or payment.get("amount") != plan.amount
         or payment.get("currency") != plan.currency
@@ -173,7 +170,7 @@ def verify_provider_payment(
 def grant_verified_payment(
     user_id: str,
     plan: Plan,
-    subscription_id: str,
+    order_id: str,
     payment_id: str,
     event_id: str,
 ) -> BillingAccount:
@@ -218,7 +215,7 @@ def grant_verified_payment(
                 "$setOnInsert": {
                     "_id": event_id,
                     "user_id": user_id,
-                    "subscription_id": subscription_id,
+                    "order_id": order_id,
                     "payment_id": payment_id,
                     "plan_id": plan.id,
                     "credits": plan.credits,
@@ -235,16 +232,16 @@ def grant_verified_payment(
         raise HTTPException(status_code=503, detail="Could not apply billing credits.") from exc
 
 
-def get_subscription_mapping(subscription_id: str, user_id: str) -> dict:
+def get_order_mapping(order_id: str, user_id: str) -> dict:
     try:
-        mapping = subscriptions.find_one(
-            {"_id": subscription_id, "user_id": user_id},
+        mapping = orders.find_one(
+            {"_id": order_id, "user_id": user_id},
         )
     except PyMongoError as exc:
-        raise HTTPException(status_code=503, detail="Could not load subscription.") from exc
+        raise HTTPException(status_code=503, detail="Could not load payment.") from exc
 
     if mapping is None:
-        raise HTTPException(status_code=404, detail="Subscription not found.")
+        raise HTTPException(status_code=404, detail="Payment not found.")
     return mapping
 
 
@@ -267,52 +264,38 @@ def billing_status(user: CurrentUser) -> BillingAccount:
     return account_response(ensure_account(user["uid"]))
 
 
-@router.post("/subscription")
-def create_subscription(
+@router.post("/order")
+def create_order(
     request: PlanRequest,
     user: CurrentUser,
-) -> BillingAccount | SubscriptionCheckout:
+) -> BillingAccount | OrderCheckout:
     plan = get_plan(request.plan_id)
     account = ensure_account(user["uid"])
 
     if plan.id == "free":
         return account_response(account)
-    if not plan.razorpay_plan_id:
-        raise HTTPException(status_code=503, detail="This plan is not configured.")
-
     client = get_razorpay_client()
     try:
-        provider_plan = client.plan.fetch(plan.razorpay_plan_id)
-        if (
-            provider_plan.get("amount") != plan.amount
-            or provider_plan.get("currency") != plan.currency
-        ):
-            raise HTTPException(
-                status_code=503,
-                detail="The configured billing plan does not match.",
-            )
-
-        subscription_record = client.subscription.create(
+        order_record = client.order.create(
             {
-                "plan_id": plan.razorpay_plan_id,
-                "total_count": 120,
-                "quantity": 1,
-                "customer_notify": False,
+                "amount": plan.amount,
+                "currency": plan.currency,
+                "receipt": f"benchwork-{user['uid'][:12]}",
                 "notes": {
                     "benchwork_user_id": user["uid"],
                     "benchwork_plan_id": plan.id,
                 },
             }
         )
-        subscription_id = subscription_record["id"]
-        subscriptions.insert_one(
+        order_id = order_record["id"]
+        orders.insert_one(
             {
-                "_id": subscription_id,
+                "_id": order_id,
                 "user_id": user["uid"],
                 "plan_id": plan.id,
                 "amount": plan.amount,
                 "currency": plan.currency,
-                "status": subscription_record.get("status", "created"),
+                "status": order_record.get("status", "created"),
                 "created_at": datetime.now(timezone.utc),
             }
         )
@@ -321,17 +304,16 @@ def create_subscription(
     except PyMongoError as exc:
         raise HTTPException(
             status_code=503,
-            detail="Could not save the subscription.",
+            detail="Could not save the payment.",
         ) from exc
     except (BadRequestError, GatewayError, ServerError) as exc:
         raise HTTPException(
             status_code=502,
-            detail="Could not create a subscription.",
+            detail="Could not create a payment.",
         ) from exc
 
-    return SubscriptionCheckout(
-        key_id=os.environ["RAZORPAY_KEY_ID"],
-        subscription_id=subscription_id,
+    return OrderCheckout(
+        order_id=order_id,
         plan_id=plan.id,
         amount=plan.amount,
         currency=plan.currency,
@@ -340,36 +322,41 @@ def create_subscription(
 
 
 @router.post("/verify")
-def verify_subscription_payment(
+def verify_order_payment(
     request: PaymentVerification,
     user: CurrentUser,
 ) -> BillingAccount:
-    mapping = get_subscription_mapping(request.razorpay_subscription_id, user["uid"])
+    mapping = get_order_mapping(request.razorpay_order_id, user["uid"])
     plan = get_plan(mapping["plan_id"])
     if mapping.get("amount") != plan.amount or mapping.get("currency") != plan.currency:
-        raise HTTPException(status_code=400, detail="Subscription does not match the selected plan.")
+        raise HTTPException(status_code=400, detail="Payment does not match the selected plan.")
     key_secret = os.getenv("RAZORPAY_KEY_SECRET")
     if not key_secret:
         raise HTTPException(status_code=503, detail="Billing is not configured.")
 
-    expected = hmac.new(
-        key_secret.encode(),
-        f"{request.razorpay_payment_id}|{request.razorpay_subscription_id}".encode(),
-        hashlib.sha256,
-    ).hexdigest()
-    if not hmac.compare_digest(expected, request.razorpay_signature):
-        raise HTTPException(status_code=400, detail="Invalid payment verification.")
+    client = get_razorpay_client()
+    try:
+        client.utility.verify_signature(
+            f"{request.razorpay_order_id}|{request.razorpay_payment_id}",
+            request.razorpay_signature,
+            key_secret,
+        )
+    except (BadRequestError, GatewayError, ServerError, SignatureVerificationError) as exc:
+        raise HTTPException(
+            status_code=400,
+            detail="Payment verification failed. Use the matching Razorpay Test key secret and try a new checkout.",
+        ) from exc
 
     verify_provider_payment(
-        get_razorpay_client(),
-        request.razorpay_subscription_id,
+        client,
+        request.razorpay_order_id,
         request.razorpay_payment_id,
         plan,
     )
     return grant_verified_payment(
         user["uid"],
         plan,
-        request.razorpay_subscription_id,
+        request.razorpay_order_id,
         request.razorpay_payment_id,
         f"checkout:{request.razorpay_payment_id}",
     )
@@ -399,18 +386,17 @@ async def razorpay_webhook(request: Request) -> dict[str, bool]:
         raise HTTPException(status_code=400, detail="Invalid webhook payload.") from exc
 
     event_name = payload.get("event")
-    if event_name not in SUBSCRIPTION_EVENTS:
+    if event_name not in PAYMENT_EVENTS:
         return {"received": True}
 
-    subscription = payload.get("payload", {}).get("subscription", {}).get("entity", {})
     payment = payload.get("payload", {}).get("payment", {}).get("entity", {})
-    subscription_id = subscription.get("id")
+    order_id = payment.get("order_id")
     payment_id = payment.get("id")
-    if not subscription_id or not payment_id:
+    if not order_id or not payment_id:
         return {"received": True}
 
     try:
-        mapping = subscriptions.find_one({"_id": subscription_id})
+        mapping = orders.find_one({"_id": order_id})
     except PyMongoError as exc:
         raise HTTPException(status_code=503, detail="Could not load subscription.") from exc
     if mapping is None:
@@ -421,14 +407,14 @@ async def razorpay_webhook(request: Request) -> dict[str, bool]:
         return {"received": True}
     verify_provider_payment(
         get_razorpay_client(),
-        subscription_id,
+        order_id,
         payment_id,
         plan,
     )
     grant_verified_payment(
         mapping["user_id"],
         plan,
-        subscription_id,
+        order_id,
         payment_id,
         event_id,
     )

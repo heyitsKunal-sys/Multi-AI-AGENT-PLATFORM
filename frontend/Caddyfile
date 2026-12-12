@@ -1,0 +1,13 @@
+{$BENCHWORK_DOMAIN:localhost} {
+	encode gzip
+
+	@api path /auth* /chat* /coding* /search* /documents* /ppt* /auto* /billing*
+	handle @api {
+		reverse_proxy backend:8000
+	}
+
+	handle {
+		try_files {path} /index.html
+		file_server
+	}
+}

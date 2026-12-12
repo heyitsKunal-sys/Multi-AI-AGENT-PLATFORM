@@ -48,6 +48,7 @@ import {
   CardTitle,
 } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
+import { apiUrl } from './api'
 import { auth } from './firebase'
 import PaymentPage from './Payment'
 import { isPlanId, plans } from './plans'
@@ -95,7 +96,7 @@ type IndexedPdf = { document_id: string; page_count: number }
 type AttachedPdf = { id: string; name: string }
 
 async function postPdf<T>(path: string, token: string, body: FormData | string): Promise<T> {
-  const response = await fetch(path, {
+  const response = await fetch(apiUrl(path), {
     method: 'POST',
     headers: {
       Authorization: `Bearer ${token}`,
@@ -120,7 +121,7 @@ async function generatePresentation(
   topic: string, slideCount: number, token: string, conversationId: string,
 ) {
   const params = new URLSearchParams({ conversation_id: conversationId })
-  const response = await fetch(`/ppt/generate?${params}`, {
+  const response = await fetch(apiUrl(`/ppt/generate?${params}`), {
     method: 'POST',
     headers: {
       Authorization: `Bearer ${token}`,
@@ -159,7 +160,7 @@ function downloadPresentation(presentation: Blob) {
 type Specialist = Exclude<AgentId, 'auto'>
 
 async function chooseSpecialist(message: string, hasPdf: boolean, token: string): Promise<Specialist> {
-  const response = await fetch('/auto/route', {
+  const response = await fetch(apiUrl('/auto/route'), {
     method: 'POST',
     headers: {
       Authorization: `Bearer ${token}`,
@@ -185,6 +186,14 @@ async function chooseSpecialist(message: string, hasPdf: boolean, token: string)
   }
 
   return agent
+}
+
+async function readJsonResponse<T>(response: Response): Promise<T> {
+  try {
+    return await response.json() as T
+  } catch {
+    throw new Error('The server returned an unexpected response. Try again.')
+  }
 }
 
 function requestedSlideCount(message: string): number {
@@ -828,7 +837,7 @@ async function fetchChatHistory(
 
   function request(token: string) {
     assertActiveSession()
-    return fetch(path, {
+    return fetch(apiUrl(path), {
       headers: { Authorization: `Bearer ${token}` },
       signal,
     })
@@ -910,12 +919,15 @@ function Workspace({
     async function loadBilling() {
       try {
         const token = await user.getIdToken()
-        const response = await fetch('/billing/status', {
+        const response = await fetch(apiUrl('/billing/status'), {
           headers: { Authorization: `Bearer ${token}` },
           signal: controller.signal,
         })
         if (!response.ok) return
-        const account = await response.json()
+        const account = await readJsonResponse<{
+          plan_id: PlanId
+          credits: number
+        }>(response)
         if (!controller.signal.aborted) setBillingAccount(account)
       } catch (requestError) {
         if (!controller.signal.aborted && requestError instanceof Error) {
@@ -940,7 +952,7 @@ function Workspace({
             : 'Could not load recent chats.')
         }
 
-        const data: ConversationSummary[] = await response.json()
+        const data = await readJsonResponse<ConversationSummary[]>(response)
         if (!controller.signal.aborted) {
           setConversations(data)
           setConversationStatus('ready')
@@ -972,7 +984,7 @@ function Workspace({
         const response = await fetchChatHistory(user, path, controller.signal)
         if (!response.ok) throw new Error('Could not load this chat.')
 
-        const turns: Array<{
+        const turns = await readJsonResponse<Array<{
           id: string
           message: string
           reply: string
@@ -983,7 +995,7 @@ function Workspace({
           pdf_sources?: PdfSource[]
           pdf_document?: AttachedPdf | null
           presentation_id?: string | null
-        }> = await response.json()
+        }>>(response)
         if (!controller.signal.aborted) {
           const latest = turns.at(-1)
           if (latest) setSelectedAgent(latest.agent)
@@ -1058,13 +1070,13 @@ function Workspace({
 
       const token = await currentUser.getIdToken()
       const id = conversation.id ?? 'earlier'
-      const response = await fetch(`/chat/conversations/${id}/pin`, {
+      const response = await fetch(apiUrl(`/chat/conversations/${id}/pin`), {
         method: 'PATCH',
         headers: { Authorization: `Bearer ${token}` },
       })
       if (!response.ok) throw new Error('Could not pin this chat.')
 
-      const data: { pinned: boolean } = await response.json()
+      const data = await readJsonResponse<{ pinned: boolean }>(response)
       setConversations((current) =>
         current
           .map((item) =>
@@ -1096,7 +1108,7 @@ function Workspace({
 
       const token = await currentUser.getIdToken()
       const id = conversation.id ?? 'earlier'
-      const response = await fetch(`/chat/conversations/${id}`, {
+      const response = await fetch(apiUrl(`/chat/conversations/${id}`), {
         method: 'DELETE',
         headers: { Authorization: `Bearer ${token}` },
       })
@@ -1251,7 +1263,7 @@ function Workspace({
         agent === 'search'
           ? { query: text, include_images: true }
           : { message: text }
-      const response = await fetch(endpoint, {
+      const response = await fetch(apiUrl(endpoint), {
         method: 'POST',
         headers: {
           Authorization: `Bearer ${token}`,
@@ -1274,7 +1286,7 @@ function Workspace({
       let responseFiles: GeneratedFile[] = []
       let responseSources: SearchResponse['results'] = []
       if (agent === 'coding') {
-        const data: CodingResponse = await response.json()
+        const data = await readJsonResponse<CodingResponse>(response)
         reply = data.reply
         responseFiles = data.files
         if (responseFiles.length > 0) {
@@ -1284,12 +1296,12 @@ function Workspace({
           setPreviewOpen(true)
         }
       } else if (agent === 'search') {
-        const data: SearchResponse = await response.json()
+        const data = await readJsonResponse<SearchResponse>(response)
         responseImages = data.images
         responseSources = data.results
         reply = data.answer || 'Here are the most relevant results.'
       } else {
-        const data: { reply: string } = await response.json()
+        const data = await readJsonResponse<{ reply: string }>(response)
         reply = data.reply
       }
 
@@ -1321,7 +1333,7 @@ function Workspace({
   }
 
   return (
-    <div className="flex min-h-dvh overflow-hidden bg-[#080a0f] text-zinc-100">
+    <div className="flex h-dvh overflow-hidden bg-[#080a0f] text-zinc-100">
       {sidebarOpen && (
         <button
           type="button"
@@ -1332,7 +1344,7 @@ function Workspace({
       )}
 
       <aside
-        className={`fixed inset-y-0 left-0 z-50 flex w-72 flex-col border-r border-white/8 bg-[#0b0e14] transition-transform lg:static lg:translate-x-0 ${
+        className={`fixed inset-y-0 left-0 z-50 flex h-dvh w-72 flex-col overflow-hidden border-r border-white/8 bg-[#0b0e14] transition-transform lg:static lg:h-full lg:translate-x-0 ${
           sidebarOpen ? 'translate-x-0' : '-translate-x-full'
         }`}
       >
@@ -1348,7 +1360,7 @@ function Workspace({
             <X className="size-4" />
           </Button>
         </div>
-        <div className="p-4">
+        <div className="shrink-0 p-4">
           <Button
             className="h-11 w-full bg-blue-600 text-white hover:bg-blue-500"
             onClick={startNewChat}
@@ -1357,7 +1369,7 @@ function Workspace({
             <Plus className="size-5" /> New chat
           </Button>
         </div>
-        <div className="min-h-0 flex-1 px-3 py-2">
+        <div className="min-h-0 flex-1 overflow-y-auto px-3 py-2 overscroll-contain [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
           <p className="px-2 pb-3 text-xs font-medium text-zinc-500">Recent chats</p>
           <nav className="space-y-1" aria-label="Recent chats">
             {conversationStatus === 'loading' && (
@@ -1437,7 +1449,7 @@ function Workspace({
             ))}
           </nav>
         </div>
-        <div className="border-t border-white/8 p-4">
+        <div className="shrink-0 border-t border-white/8 p-4">
           <div className="flex items-center gap-3 rounded-xl px-2 py-2">
             <span className="grid size-9 place-items-center rounded-full bg-zinc-800 text-zinc-300">
               <UserRound className="size-4" />
@@ -1638,14 +1650,14 @@ function Workspace({
                   </p>
                 )}
 
-                <div className="mt-auto mb-4 flex flex-wrap justify-center gap-2">
+                <div className="mt-auto mb-4 grid grid-cols-2 gap-2 sm:grid-cols-3 lg:flex lg:flex-wrap lg:justify-center">
                   {workspaceAgents.map((agent) => {
                     const Icon = agent.icon
                     const active = selectedAgent === agent.id
                     return (
                       <button
                         type="button"
-                        className={`inline-flex h-9 items-center gap-2 rounded-lg border px-3 text-sm transition ${
+                        className={`inline-flex h-9 items-center justify-center gap-2 rounded-lg border px-3 text-sm transition ${
                           active
                             ? 'border-blue-400/30 bg-blue-500/15 text-blue-100'
                             : 'border-white/8 bg-[#0d1118] text-zinc-400 hover:bg-white/[0.055] hover:text-zinc-100'

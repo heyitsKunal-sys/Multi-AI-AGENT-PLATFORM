@@ -20,6 +20,7 @@ os.environ.setdefault("GROQ_API_KEY", "test-key")
 os.environ.setdefault("GROQ_MODEL", "test-model")
 os.environ.setdefault("MONGODB_URI", "mongodb://localhost:27017")
 os.environ.setdefault("MONGODB_DB", "test")
+os.environ.setdefault("DOCUMENT_SERVICE_API_KEY", "test-document-key")
 
 with patch("firebase_admin.initialize_app", return_value=object()):
     import auto_routes
@@ -45,6 +46,26 @@ def api_error() -> APIError:
 
 
 class PdfGroqTests(TestCase):
+    def test_document_service_calls_include_auth_and_owner(self):
+        response = SimpleNamespace(
+            status_code=200,
+            content=b'{"document_id":"11111111-1111-1111-1111-111111111111","page_count":1}',
+        )
+        with patch.object(document_routes.httpx, "post", return_value=response) as post:
+            document_routes.call_document_service(
+                "index",
+                expected_status=200,
+                files={"file": ("guide.pdf", b"%PDF-", "application/pdf")},
+                data={"user_id": "user-1"},
+            )
+
+        request_options = post.call_args.kwargs
+        self.assertEqual(
+            request_options["headers"]["X-BenchWork-Document-Key"],
+            "test-document-key",
+        )
+        self.assertEqual(request_options["data"]["user_id"], "user-1")
+
     def test_answer_citations_and_saved_turn_persistence(self):
         retrieval = document_routes.PdfRetrieval(
             question="What is the topic?",

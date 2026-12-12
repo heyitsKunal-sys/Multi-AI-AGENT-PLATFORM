@@ -18,6 +18,10 @@ TAVILY_SEARCH_URL = "https://api.tavily.com/search"
 SEARCH_CACHE_TTL_SECONDS = 300
 
 redis_url = os.getenv("REDIS_URL")
+redis_host = os.getenv("REDIS_HOST")
+redis_port = os.getenv("REDIS_PORT", "6379")
+if redis_url is None and redis_host:
+    redis_url = f"redis://{redis_host}:{redis_port}/0"
 search_cache = (
     Redis.from_url(
         redis_url,

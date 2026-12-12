@@ -12,15 +12,15 @@ import {
 } from '@/components/ui/card'
 import { plans } from './plans'
 import type { PlanId } from './plans'
+import { apiUrl } from './api'
 
 type BillingAccount = {
   plan_id: PlanId
   credits: number
 }
 
-type SubscriptionCheckout = {
-  key_id: string
-  subscription_id: string
+type OrderCheckout = {
+  order_id: string
   plan_id: PlanId
   amount: number
   currency: string
@@ -38,7 +38,7 @@ type PaymentStatus =
 
 type RazorpayResponse = {
   razorpay_payment_id: string
-  razorpay_subscription_id: string
+  razorpay_order_id: string
   razorpay_signature: string
 }
 
@@ -46,7 +46,7 @@ declare global {
   interface Window {
     Razorpay?: new (options: {
       key: string
-      subscription_id: string
+      order_id: string
       name: string
       description: string
       prefill: { email?: string }
@@ -82,7 +82,7 @@ async function billingRequest<T>(
   body?: unknown,
 ): Promise<T> {
   const token = await user.getIdToken()
-  const response = await fetch(path, {
+  const response = await fetch(apiUrl(path), {
     method: body === undefined ? 'GET' : 'POST',
     headers: {
       Authorization: `Bearer ${token}`,
@@ -166,7 +166,7 @@ export default function PaymentPage({
       setError(
         requestError instanceof Error
           ? requestError.message
-          : 'Payment verification failed.',
+          : 'Payment verification failed. Refresh the page and try a new checkout.',
       )
       setStatus('failure')
     }
@@ -179,24 +179,29 @@ export default function PaymentPage({
     setError('')
 
     try {
-      const checkout = await billingRequest<SubscriptionCheckout | BillingAccount>(
+      const checkout = await billingRequest<OrderCheckout | BillingAccount>(
         user,
-        '/billing/subscription',
+        '/billing/order',
         { plan_id: planId },
       )
 
-      if (!('subscription_id' in checkout)) {
+      if ('credits' in checkout) {
         setAccount(checkout)
         onAccountUpdated(checkout)
         setStatus('success')
         return
       }
 
+      const keyId = import.meta.env.VITE_RAZORPAY_KEY_ID as string | undefined
+      if (!keyId) {
+        throw new Error('Razorpay Checkout is not configured.')
+      }
+
       await loadCheckoutScript()
       setStatus('checkout')
       const razorpay = new window.Razorpay!({
-        key: checkout.key_id,
-        subscription_id: checkout.subscription_id,
+        key: keyId,
+        order_id: checkout.order_id,
         name: 'BenchWork',
         description: `${plans.find((plan) => plan.id === planId)?.name ?? 'BenchWork'} monthly plan`,
         prefill: { email: user.email ?? undefined },
