@@ -471,7 +471,7 @@ function AuthPage({
                   </label>
                   <Input
                     id="email"
-                    className="h-11 bg-black/20"
+                    className="h-11 bg-black/20 text-zinc-100"
                     type="email"
                     autoComplete="email"
                     placeholder="you@example.com"
