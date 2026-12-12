@@ -486,7 +486,7 @@ function AuthPage({
                   </label>
                   <Input
                     id="password"
-                    className="h-11 bg-black/20"
+                    className="h-11 bg-black/20 text-zinc-100"
                     type="password"
                     autoComplete={isSignup ? 'new-password' : 'current-password'}
                     placeholder="At least 6 characters"
