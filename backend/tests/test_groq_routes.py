@@ -46,6 +46,46 @@ def api_error() -> APIError:
 
 
 class PdfGroqTests(TestCase):
+    def test_index_allows_document_service_warmup_and_processing(self):
+        document_id = UUID("11111111-1111-1111-1111-111111111111")
+        upload = document_routes.UploadFile(BytesIO(b"%PDF-"), filename="guide.pdf")
+        health = httpx.Response(
+            200,
+            json={"status": "ok"},
+            request=httpx.Request("GET", "https://docs.example/health"),
+        )
+        indexed = httpx.Response(
+            201, json={"document_id": str(document_id), "page_count": 1}
+        )
+
+        with (
+            patch.object(document_routes.httpx, "get", return_value=health) as get,
+            patch.object(document_routes.httpx, "post", return_value=indexed) as post,
+            patch.object(document_routes.saved_documents, "insert_one") as insert,
+        ):
+            result = document_routes.index_document(upload, {"uid": "user-1"})
+
+        self.assertEqual(get.call_args.kwargs["timeout"].read, 65.0)
+        self.assertEqual(get.call_args.kwargs["timeout"].connect, 5.0)
+        self.assertEqual(post.call_args.kwargs["timeout"], 120.0)
+        self.assertEqual(result.document_id, document_id)
+        self.assertEqual(insert.call_args.args[0]["user_id"], "user-1")
+
+    def test_index_timeout_is_logged_and_does_not_save_document(self):
+        upload = document_routes.UploadFile(BytesIO(b"%PDF-"), filename="guide.pdf")
+        with (
+            patch.object(document_routes, "verify_document_service"),
+            patch.object(document_routes.httpx, "post", side_effect=httpx.ReadTimeout("")),
+            patch.object(document_routes.saved_documents, "insert_one") as insert,
+            self.assertLogs(document_routes.logger, level="WARNING") as logs,
+            self.assertRaises(HTTPException) as raised,
+        ):
+            document_routes.index_document(upload, {"uid": "user-1"})
+
+        self.assertEqual(raised.exception.status_code, 504)
+        self.assertIn("index: ReadTimeout", logs.output[0])
+        insert.assert_not_called()
+
     def test_document_service_calls_include_auth_and_owner(self):
         response = SimpleNamespace(
             status_code=200,

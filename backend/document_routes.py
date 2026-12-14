@@ -22,6 +22,8 @@ DOCUMENT_SERVICE_URL = os.getenv(
     "DOCUMENT_SERVICE_URL", "http://127.0.0.1:8001"
 ).rstrip("/")
 DOCUMENT_SERVICE_API_KEY = os.getenv("DOCUMENT_SERVICE_API_KEY")
+DOCUMENT_HEALTH_TIMEOUT = httpx.Timeout(65.0, connect=5.0)
+DOCUMENT_INDEX_TIMEOUT_SECONDS = 120.0
 MAX_PDF_BYTES = 10 * 1024 * 1024
 SOURCE_EXCERPT_LENGTH = 300
 ANSWER_INSTRUCTIONS = (
@@ -80,11 +82,12 @@ def verify_document_service() -> None:
         response = httpx.get(
             f"{DOCUMENT_SERVICE_URL}/health",
             headers={"X-BenchWork-Document-Key": DOCUMENT_SERVICE_API_KEY},
-            timeout=3.0,
+            timeout=DOCUMENT_HEALTH_TIMEOUT,
         )
         response.raise_for_status()
         status = response.json()
     except (httpx.HTTPError, ValueError, AttributeError) as exc:
+        logger.warning("Document Service health check failed: %s", type(exc).__name__)
         raise HTTPException(
             status_code=503,
             detail="Document Service could not be verified. Check that it is running.",
@@ -114,13 +117,23 @@ def call_document_service(
     try:
         response = httpx.post(
             f"{DOCUMENT_SERVICE_URL}/documents/{endpoint}",
-            timeout=60.0,
+            timeout=DOCUMENT_INDEX_TIMEOUT_SECONDS if endpoint == "index" else 60.0,
             headers=headers,
             **request_options,
         )
     except httpx.TimeoutException as exc:
+        logger.warning(
+            "Document Service request timed out for %s: %s",
+            endpoint.rsplit("/", 1)[-1],
+            type(exc).__name__,
+        )
         raise HTTPException(status_code=504, detail="Document Service timed out.") from exc
     except httpx.RequestError as exc:
+        logger.warning(
+            "Document Service request failed for %s: %s",
+            endpoint.rsplit("/", 1)[-1],
+            type(exc).__name__,
+        )
         raise HTTPException(status_code=503, detail="Document Service is unavailable.") from exc
 
     if response.status_code in {404, 413, 415, 422}:
