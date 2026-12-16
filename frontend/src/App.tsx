@@ -1880,11 +1880,7 @@ export default function App() {
             window.history.replaceState({}, '', pendingUrl.pathname + pendingUrl.search)
           } else {
             setPage('workspace')
-            const path = window.location.pathname
-             if (path === '/login' || path === '/signup') {
-               
-               window.history.replaceState(window.history.state, '', '/')
-             }
+            window.history.replaceState({}, '', '/')
           }
           sessionStorage.removeItem('benchwork.pendingRoute')
           sessionStorage.removeItem('benchwork.pendingPlan')
@@ -1897,6 +1893,10 @@ export default function App() {
           setPage('payment')
         } else {
           setPage('workspace')
+          const path = window.location.pathname
+          if (path === '/login' || path === '/signup') {
+            window.history.replaceState(window.history.state, '', '/')
+          }
         }
         return
       }
