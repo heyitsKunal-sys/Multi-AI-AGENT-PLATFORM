@@ -1880,7 +1880,11 @@ export default function App() {
             window.history.replaceState({}, '', pendingUrl.pathname + pendingUrl.search)
           } else {
             setPage('workspace')
-            window.history.replaceState({}, '', '/')
+            const path = window.location.pathname
+             if (path === '/login' || path === '/signup') {
+               
+               window.history.replaceState(window.history.state, '', '/')
+             }
           }
           sessionStorage.removeItem('benchwork.pendingRoute')
           sessionStorage.removeItem('benchwork.pendingPlan')
