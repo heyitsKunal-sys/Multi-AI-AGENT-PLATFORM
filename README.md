@@ -1,201 +1,135 @@
 # BenchWork
 
-BenchWork is a React/Vite workspace backed by a FastAPI API, a separate
-Document Service, Redis search caching, MongoDB Atlas, Firebase Auth, and
-Groq-powered agents.
+BenchWork is a multi-agent AI workspace for chatting, writing code, searching the web, asking questions about PDFs, and generating PowerPoint files. Use a dedicated mode or let Auto Agent choose one based on your request. Sign in to keep conversations in one workspace.
 
-## Local development on Windows
+## Agent modes
 
-From the repository root:
+| Mode | What it does |
+| --- | --- |
+| Auto | Classifies a request and routes it to the appropriate agent. |
+| Chat | Answers general questions and uses conversation history for follow-ups. |
+| Coding | Explains or generates code and returns files for preview in the workspace. |
+| Search | Uses Tavily to return a web answer with source links and optional images. |
+| PDF | Indexes an uploaded document, retrieves relevant passages, and answers questions with page references. |
+| PPT | Generates a downloadable PowerPoint presentation from a prompt. |
+
+## How it works
+
+The React frontend signs users in with Firebase Auth and sends their ID token to the FastAPI backend. The backend verifies the token, stores conversations in MongoDB, and calls Groq for LLM tasks. Search uses Tavily with a Redis cache and can still query Tavily if the cache is unavailable.
+
+PDF upload and retrieval run in a separate FastAPI Document Service. It extracts page text, splits it into chunks, and stores embeddings for similarity search. Local development uses ChromaDB. The Render deployment stores chunks and embeddings in MongoDB Atlas Vector Search using the `document_chunks_vector` index. The API checks document ownership before retrieval and uses a shared key to call the Document Service.
+
+| Layer | Technologies |
+| --- | --- |
+| Frontend | React, TypeScript, Vite, Tailwind CSS |
+| API and document processing | Python, FastAPI, PyMongo, pypdf, python-pptx |
+| AI and search | Groq, `openai/gpt-oss-120b`, Tavily |
+| Data and cache | MongoDB Atlas, Atlas Vector Search, ChromaDB, Redis-compatible cache |
+| Authentication and billing | Firebase Auth, Razorpay Test Mode |
+| Build and deployment | Docker Compose, GitHub Actions, GitHub Container Registry, Render |
+
+## Repository structure
+
+| Path | Purpose |
+| --- | --- |
+| [`frontend/`](frontend/) | Vite app, landing page, sign-in, workspace, and payment UI. |
+| [`backend/`](backend/) | FastAPI entry point, agent routes, authentication, conversations, billing, and API tests. |
+| [`document_service/`](document_service/) | PDF extraction, indexing, vector retrieval, and document tests. |
+| [`compose.yaml`](compose.yaml) | Local backend, Document Service, and Redis configuration. |
+| [`compose.release.yaml`](compose.release.yaml) | Runs published API and Document Service images locally. |
+| [`render.yaml`](render.yaml) | Render Blueprint for the site, API, Document Service, and cache. |
+| [`.github/workflows/`](.github/workflows/) | CI checks and container release workflows. |
+
+## Run locally
+
+Use Docker with Compose v2 and the Node.js version in [`.nvmrc`](.nvmrc). You also need a MongoDB URI, a Groq API key, and a Firebase project with Email/Password sign-in enabled. Add a Tavily API key for Search. Razorpay Test Mode credentials are needed only to try billing.
+
+### 1. Clone and configure
+
+```bash
+git clone https://github.com/heyitsKunal-sys/Multi-AI-AGENT-PLATFORM.git
+cd Multi-AI-AGENT-PLATFORM
+cp backend/.env.example backend/.env
+cp frontend/.env.example frontend/.env
+```
+
+In PowerShell, use `Copy-Item backend/.env.example backend/.env` and `Copy-Item frontend/.env.example frontend/.env`.
+
+- In `backend/.env`, set `MONGODB_URI` and `GROQ_API_KEY`. Set `TAVILY_API_KEY` to enable Search. The examples provide local defaults for the model, database name, and frontend origin.
+- In `frontend/.env`, fill in the four `VITE_FIREBASE_*` values from the Firebase web app config. Leave `VITE_API_BASE_URL` blank for local development so Vite proxies API calls.
+- Store the Firebase Admin service-account JSON outside the repo. Set `BENCHWORK_FIREBASE_KEY_FILE` to its absolute path before starting Compose. Compose mounts that file into the API container.
+- The local Compose setup supplies the same `DOCUMENT_SERVICE_API_KEY` to both services. To override the local default, set `BENCHWORK_DOCUMENT_SERVICE_KEY` before starting Compose.
+
+### 2. Start the backend services
+
+From the repository root on macOS or Linux:
+
+```bash
+export BENCHWORK_FIREBASE_KEY_FILE="/absolute/path/to/firebase-admin.json"
+docker compose up --build -d
+docker compose ps
+```
+
+On Windows PowerShell:
 
 ```powershell
+$env:BENCHWORK_FIREBASE_KEY_FILE = "C:\path\to\firebase-admin.json"
 docker compose up --build -d
+docker compose ps
+```
 
+### 3. Start the frontend
+
+In another terminal from the repository root:
+
+```bash
 cd frontend
 npm ci
 npm run dev
 ```
 
-Keep the frontend running locally. The API is available at
-`http://127.0.0.1:8000`; Redis and the Document Service remain internal to
-the Compose network. The existing `backend/.env` and Firebase Admin JSON
-remain local and are not copied into images.
+Open the URL printed by Vite, usually [http://localhost:5173](http://localhost:5173). The API is at [http://127.0.0.1:8000](http://127.0.0.1:8000). FastAPI exposes [interactive API docs](http://127.0.0.1:8000/docs), `GET /health` for liveness, and `GET /ready` to check MongoDB connectivity. Run `docker compose stop` from the root to stop the local services.
 
-Stop the development stack without deleting data:
+## Tests and releases
 
-```powershell
-cd K:\Multi-AI-AGENT-PLATFORM
-docker compose stop
-```
-
-Restart it later with:
-
-```powershell
-docker compose start
-```
-
-## Create a release tag
-
-After the `main` CI run passes:
-
-```powershell
-cd K:\Multi-AI-AGENT-PLATFORM
-git switch main
-git pull --ff-only
-git tag -a v0.1.0 -m "BenchWork v0.1.0"
-git push origin v0.1.0
-```
-
-The tag must use `vMAJOR.MINOR.PATCH` and point to a commit on `main`.
-Pushing it starts CI and publishes both GHCR images only after CI passes.
-
-## Run a released version locally
-
-Set the exact release version and authenticate to GHCR if the packages are
-private:
-
-```powershell
-$env:BENCHWORK_RELEASE = "v0.1.0"
-$token = Read-Host "GitHub PAT with read:packages" -AsSecureString
-[System.Net.NetworkCredential]::new("", $token).Password |
-  docker login ghcr.io -u heyitsKunal-sys --password-stdin
-```
-
-The release Compose file pulls the API and Document Service images without
-building local application images:
-
-```powershell
-cd K:\Multi-AI-AGENT-PLATFORM
-docker compose -f compose.yaml -f compose.release.yaml config --quiet
-docker compose -f compose.yaml -f compose.release.yaml pull
-docker compose -f compose.yaml -f compose.release.yaml up -d
-
-Invoke-RestMethod http://127.0.0.1:8000/health
-Invoke-RestMethod http://127.0.0.1:8000/ready
-docker compose -f compose.yaml -f compose.release.yaml ps
-```
-
-The release setup reuses the existing `document_service/.chroma` bind mount,
-so previously indexed PDFs remain available. It does not delete volumes or
-stored data.
-
-## Roll back a release
-
-Select a previously published version that is compatible with the stored
-data:
-
-```powershell
-$env:BENCHWORK_RELEASE = "v0.0.9"
-docker compose -f compose.yaml -f compose.release.yaml pull
-docker compose -f compose.yaml -f compose.release.yaml up -d
-
-Invoke-RestMethod http://127.0.0.1:8000/health
-Invoke-RestMethod http://127.0.0.1:8000/ready
-```
-
-Rollback assumes the existing MongoDB and ChromaDB data remain compatible
-with the earlier image version.
-
-## CI/CD
-
-Pull requests and pushes to `main` run frontend lint/build, mocked Python
-tests, and Docker Compose validation. A valid release tag on `main` runs the
-same checks and then publishes versioned and commit-SHA-tagged API and
-Document Service images to GHCR. The frontend continues to run locally with
-`npm run dev`.
-
-## Deploy on Render with ₹0 infrastructure cost
-
-The repository includes `render.yaml` for a free static site, a free FastAPI
-web service, a free Document Service web service, and a free Render Key Value
-instance. The frontend and API use separate origins. The frontend's
-`VITE_API_BASE_URL` is required for production builds, and FastAPI permits only
-the configured `FRONTEND_ORIGIN`.
-
-The free Render plan provides 512 MB RAM and 0.1 CPU per web service, 750
-shared instance hours per workspace per month, and 15-minute idle spin-down.
-The filesystem is ephemeral, so PDF data is not stored in ChromaDB on Render.
-The free Key Value instance is optional and in-memory; Search continues to
-work when Redis is unavailable.
-
-### Create the services
-
-In the Render Dashboard:
-
-1. Open **Blueprints**, select **New Blueprint**, and connect this repository.
-2. Select the `main` branch and use `render.yaml`.
-3. Keep every compute plan set to **Free**. Do not upgrade a service.
-4. Enter the required secret values when Render prompts for them.
-
-The expected public URLs are:
-
-- Frontend: `https://benchwork-web.onrender.com`
-- API: `https://benchwork-api.onrender.com`
-- Document Service: `https://benchwork-docs.onrender.com`
-
-The Document Service URL is server-only. It is not included in the frontend
-build and all document routes require `X-BenchWork-Document-Key`.
-
-### Environment variables and secret files
-
-Set these names in the Render Dashboard. Never paste values into repository
-files or chat:
-
-| Service | Variable name |
-| --- | --- |
-| Static site | `VITE_API_BASE_URL`, `VITE_FIREBASE_API_KEY`, `VITE_FIREBASE_AUTH_DOMAIN`, `VITE_FIREBASE_PROJECT_ID`, `VITE_FIREBASE_APP_ID`, `VITE_RAZORPAY_KEY_ID` |
-| API | `MONGODB_URI`, `GROQ_API_KEY`, `TAVILY_API_KEY`, `DOCUMENT_SERVICE_API_KEY`, `RAZORPAY_KEY_ID`, `RAZORPAY_KEY_SECRET`, `RAZORPAY_WEBHOOK_SECRET` |
-| Document Service | `MONGODB_URI`, `DOCUMENT_SERVICE_API_KEY` |
-
-The Blueprint also sets `MONGODB_DB`, `GROQ_MODEL`, `DOCUMENT_STORAGE`,
-`DOCUMENT_SERVICE_URL`, `FRONTEND_ORIGIN`, `REDIS_HOST`, `REDIS_PORT`, and
-`GOOGLE_APPLICATION_CREDENTIALS`.
-
-For Firebase Admin credentials, open the API service's **Settings > Secret
-Files**, upload the service-account JSON, and mount it at
-`/etc/secrets/firebase-admin.json`. Keep the file outside the repository.
-
-### Atlas PDF persistence
-
-The existing Atlas database is used for durable PDF data. The Document
-Service stores document IDs, owners, page references, text chunks, and
-384-dimensional embeddings in `document_chunks`. It creates the
-`document_chunks_vector` Atlas Vector Search index with `document_id` and
-`user_id` filters.
-
-The current Atlas cluster supports Vector Search and the `document_chunks`
-collection has no index yet. The initial deployment starts with an empty
-document store; local `.chroma` data and uploaded PDFs are not migrated.
-
-After a deploy or restart, saved PDF retrieval continues to work because
-chunks and embeddings are in Atlas. The backend verifies the document owner
-before requesting retrieval from the Document Service.
-
-### Firebase and Razorpay configuration
-
-Add `https://benchwork-web.onrender.com` to **Firebase Console > Authentication
-> Settings > Authorized domains**.
-
-In Razorpay Test Mode, configure:
-
-- Webhook URL: `https://benchwork-api.onrender.com/billing/webhook`
-- Event: `payment.captured`
-- Secret: the value stored as `RAZORPAY_WEBHOOK_SECRET`
-
-The backend accepts only `rzp_test_` keys and uses the same payment ID and
-event ID to prevent duplicate credit grants on retries.
-
-### Verify the deployment
+GitHub Actions runs frontend lint and build checks, Python unit tests, and Compose configuration validation on pull requests and pushes to `main`.
 
 ```bash
-curl -fsS https://benchwork-api.onrender.com/health
-curl -fsS https://benchwork-api.onrender.com/ready
-curl -fsS https://benchwork-web.onrender.com/payment
+# Frontend checks from the repository root
+(cd frontend && npm ci && npm run lint && npm run build)
+
+# Python checks from the repository root with Python 3.12
+python -m pip install -r backend/requirements.txt -r document_service/requirements.txt
+python -m unittest discover -s backend/tests -v
+python -m unittest discover -s document_service/tests -v
 ```
 
-The static-site rewrite serves `index.html` for `/payment` and other client
-routes. API requests use the separate API origin, so an API failure cannot
-silently receive the frontend's HTML.
+A `vMAJOR.MINOR.PATCH` tag on a commit from `main` runs the [release workflow](.github/workflows/release.yml). After CI passes, it publishes both backend images to GitHub Container Registry. Set `BENCHWORK_RELEASE` to a published tag and use `docker compose -f compose.yaml -f compose.release.yaml up -d` to run those images with the local configuration. Authenticate to GHCR first if the packages are private.
 
-Free Render services may take about one minute to spin up after inactivity.
-The Document Service may also cold-start on the first PDF request.
+## Deploy on Render
+
+Create a Blueprint from `main` using [`render.yaml`](render.yaml). It configures `benchwork-web` as a static site, `benchwork-api` and `benchwork-docs` as Python web services, and `benchwork-cache` as a Key Value instance.
+
+| Where | What to configure |
+| --- | --- |
+| `benchwork-web` | Firebase web app settings and `VITE_API_BASE_URL` pointing to the deployed API. Set `VITE_RAZORPAY_KEY_ID` for test billing. |
+| `benchwork-api` | MongoDB, Groq, and Tavily credentials. Confirm `FRONTEND_ORIGIN` matches the deployed site and `DOCUMENT_SERVICE_URL` points to the deployed Document Service. Add `firebase-admin.json` as a secret file so the API can read it at `/etc/secrets/firebase-admin.json`. |
+| `benchwork-docs` | MongoDB Atlas connection, `DOCUMENT_STORAGE=atlas`, and the same `DOCUMENT_SERVICE_API_KEY` used by the API. |
+| Firebase Auth | Add the deployed frontend hostname to Authorized domains. |
+
+Add backend secrets through the Render dashboard. Keep private values and the Firebase Admin JSON out of Git and frontend environment variables. To enable test billing, use matching Razorpay Test Mode keys and configure the `payment.captured` webhook at the API's `/billing/webhook` endpoint.
+
+An idle API or Document Service can take longer to respond on the first request. For PDF timing, measure upload and indexing separately from answering a question against an already indexed document.
+
+## Sample performance
+
+These browser network timings come from one manually captured test sample with 30 successful HTTP requests. The figures below use only the visible requests for each operation.
+
+| Operation | Requests | Observed timing |
+| --- | ---: | ---: |
+| Auto routing | 4 | 625 ms median |
+| Coding | 3 | 2.78 s median |
+| Web search | 3 | 3.69 s median |
+| PPT generation | 3 | 4.68 s median |
+| Indexed PDF Q&A | 2 | 9.69 s median |
+| PDF upload and indexing | 1 | About 96 s |
